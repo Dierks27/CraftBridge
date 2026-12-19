@@ -19,6 +19,12 @@ public interface ItemBlobs {
     /** Null when the bytes are not an item this server can read. */
     ItemStack decode(byte[] bytes);
 
+    /**
+     * What tells this stack apart ({@link ItemIdentity}), read from the same components the
+     * client reads, so the rules the server writes are rules the client can follow.
+     */
+    ItemIdentity.Facts facts(ItemStack stack);
+
     static ItemBlobs create(CraftBridgePlugin plugin) {
         try {
             return (ItemBlobs) Class.forName("com.dierks.craftbridge.link.nms.PaperItemBlobs")

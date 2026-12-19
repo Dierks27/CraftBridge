@@ -23,7 +23,10 @@ final class InboundGuard {
 
     /** A token bucket per message kind: {@code burst} at once, refilled at {@code perSecond}. */
     enum Kind {
-        /** Builds and sends the catalog: once a second is plenty (the client retries every few). */
+        /**
+         * Builds and sends the catalog and the recipes: once a second is plenty (the client
+         * retries every few).
+         */
         HELLO(1, 1),
         /** A full re-scan and snapshot: once a second. */
         RESYNC(1, 1),
@@ -34,7 +37,13 @@ final class InboundGuard {
         /** A JEI [+]: a burst of shift-clicks stays inside this. */
         TRANSFER_REQUEST(10, 4),
         /** A middle-click sort: a sort rewrites a whole container, so a few, then two a second. */
-        SORT_REQUEST(3, 2);
+        SORT_REQUEST(3, 2),
+        /**
+         * A resource pack answer, which sends the catalog and the recipes again in the look the
+         * player now sees. Not a link message, but the client decides how often it comes: a
+         * join is two or three answers, so a few at once and then one every ten seconds.
+         */
+        PACK_ANSWER(3, 0.1);
 
         final double burst;
         final double perSecond;
@@ -76,9 +85,11 @@ final class InboundGuard {
     /** May a message on {@code channel} arriving at {@code nowNanos} be handled? Spends a token if so. */
     boolean allow(String channel, long nowNanos) {
         Kind kind = Kind.of(channel);
-        if (kind == null) {
-            return true;
-        }
+        return kind == null || allow(kind, nowNanos);
+    }
+
+    /** May something of this kind, arriving at {@code nowNanos}, be handled? Spends a token if so. */
+    boolean allow(Kind kind, long nowNanos) {
         Bucket bucket = buckets.get(kind);
         if (bucket == null) {
             bucket = new Bucket(kind.burst, nowNanos);

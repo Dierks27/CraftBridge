@@ -397,6 +397,10 @@ result are correct). There is no way around it on this channel: JEI only accepts
 serializer — including JEI's own `jei:jei_shaped`, which *could* carry full stacks — is
 rejected wholesale by the client decoder.
 
+Since 0.20 a player with the CraftBridge-Client mod (0.5.0 or newer) gets the exact ingredients
+another way: the client link sends them whole, and the mod shows them in JEI's own categories in
+place of the synced copy. See *What JEI shows* under [Feature 1b](#feature-1b--the-client-link).
+
 This is the only feature that touches server internals (`jei.nms.PaperRecipeSyncEncoder`,
 compiled with paperweight-userdev against the pinned dev bundle). It is loaded
 reflectively: if a future 26.x build renames something, the feature logs one WARN and
@@ -897,14 +901,122 @@ never to nothing.
   came from a container go back to it, the rest to the player — so nothing is lost and nothing
   is duplicated. Items pulled from storage remember which chest they came from and go back
   there when the session ends.
-* **Custom items** (CraftBridge's own blocks, every custom recipe's result) are sent as a
-  catalog on hello. They are renamed vanilla items carrying plugin data rather than registry
-  entries of their own, so without this JEI has no tile for them and nothing to look their
-  recipes up from.
+* **Custom items and their recipes** are sent on hello: a catalog of every custom item, and
+  every non-vanilla recipe with the exact stacks its slots take. See *What JEI shows* below.
 * **`link.nms.PaperItemBlobs`** is the only new server-internals class: item stacks travel as
   the bytes vanilla's own slot codec produces, so components survive the trip and neither side
   has to know what they mean. If those names ever move, the link switches itself off at boot
   and the plugin carries on with phantom slots.
+
+### What JEI shows: custom items and their real recipes
+
+A custom item on a Paper server is a vanilla item a plugin dressed up (plugin data, a name, food
+components, a model from the resource pack). It is not a registry entry, so on its own JEI has
+no tile for it, and the recipes that reach JEI through `fabric:recipe_sync` show its ingredients
+as the plain items underneath: a Brownie as "bone meal + brick + brick". With the mod (0.5.0 or
+newer), on hello and whenever the recipes change, each linked player is sent:
+
+* **The item catalog** (`craftbridge:item_catalog`): one entry per custom item. CraftBridge's
+  own blocks and custom items, the result of every non-vanilla recipe, every exact ingredient
+  of those recipes (so an item that is only ever an ingredient has a tile too), and whatever
+  other plugins list through the API below (items no recipe makes: crops, seeds). JEI's search
+  finds them by the name on the item.
+* **The recipes** (`craftbridge:recipes`): every crafting, furnace, smoker, blast furnace and
+  campfire recipe outside the `minecraft` namespace, with the exact stacks each slot takes.
+  They are read from the server's own copy of the recipe: a `RecipeChoice.ExactChoice` keeps
+  its stacks there, and a recipe that had to be registered with plain materials can be
+  described through the API. The mod registers them in JEI's vanilla categories under the
+  recipe's own id and hides the plain-typed synced copy, so each recipe shows once, with Batter
+  and Chocolate in its slots. On NeoForge, which receives no recipe sync from a Paper server,
+  these are the server recipes JEI shows.
+
+**One item, whatever it looks like.** The same food sits in a pack user's hand with the pack's
+model and comes out of a recipe without it. Each catalog entry says how its stacks are told
+apart (`link.ItemIdentity`, unit tested, the same file in the mod): by the persistent-data key a
+plugin named; else by the custom name, as before 0.20; else, for an unnamed item with plugin
+data, by that data alone, ignoring the model; else by every component, as before. So "show
+recipe" on a held food finds the recipes of its tile whichever look it has. The last rule is
+kept for an item whose plugin data does not tell its stacks apart (two catalog items with the
+same data that differ in more than their model), and named items and textured heads are keyed
+exactly as they were.
+
+**The look this player sees.** The catalog and the recipes are built per player
+(`link.DisplayPlan`, unit tested). When an item is known in more than one look, a player whose
+client loaded the pack is sent the one with the pack's model and everyone else the one without;
+a model that needs a pack the player did not load is taken off rather than sent to draw as a
+missing texture. What a plugin lists for the player through the API wins over both. A pack
+answer after hello (a late download, `/craftbridge pack rebuild`) sends that player's items
+again.
+
+**Bounds.** At most 512 catalog entries and 768 KiB of them; at most 2048 recipes, 32 stacks per
+slot, in parts of about 256 KiB (at most 8), each stack written once per part. What does not fit
+is left out with one console warning and keeps its plain look in JEI; a recipe or a plugin
+callback that throws costs that one entry. Nothing here is requested by the client: it all
+follows the hello, which `link.InboundGuard` limits to one a second per player.
+
+**Old and new together.** The link protocol is still version 3. The recipes travel on a channel
+a 0.4.0 mod does not listen on, so it is never sent them, and it is sent the catalog exactly as
+0.19 built it (CraftBridge's own items and recipe results, no keys, at most 256); the hello's
+new flag is a bit it ignores. A 0.5.0 mod on a
+CraftBridge before 0.20 sees no flag and no keys, keeps no stored recipes for that server, and
+behaves as 0.4.0 did. Players without the mod are sent nothing, as ever.
+
+**[+] and described recipes.** A Linked Workbench `[+]` for a recipe a plugin described fills
+each described slot only with the item it was described with (the registered choice of such a
+recipe is a bare material, and any bone meal in range would lay out a grid that crafts nothing).
+
+### For plugin authors: your items and recipes in JEI (`CraftBridgeJei`)
+
+Most plugins need nothing: a recipe registered with `Bukkit.addRecipe` is read as it is, and its
+result and its `ExactChoice` ingredients get tiles. The API is for what cannot be read from a
+recipe. In `plugin.yml`:
+
+```yaml
+softdepend: [CraftBridge]
+```
+
+On enable (compile against the CraftBridge jar with `compileOnly`, or call it by reflection:
+every signature uses JDK and Bukkit types only):
+
+```java
+CraftBridgeJei jei = Bukkit.getServicesManager().load(CraftBridgeJei.class);
+if (jei != null) {                                    // CraftBridge missing or older: carry on
+    jei.registerIdentity(this, List.of(new NamespacedKey(this, "food")));
+    jei.registerItems(this, player -> everyItemAsThisPlayerSeesIt(player));
+    jei.describeRecipe(this, new NamespacedKey(this, "food_brownie"),
+            List.of(List.of(batter), List.of(chocolate), List.of(chocolate)));
+}
+```
+
+| Method | What it does |
+|---|---|
+| `registerIdentity(plugin, Collection<NamespacedKey> keys)` | the persistent-data keys that say which of your items a stack is (the key holding `"pizza"`). A stack carrying one is then the same item to JEI whatever else differs: the pack's model, an anvil rename, damage, other data on the stack |
+| `registerItems(plugin, Function<Player, Collection<ItemStack>> items)` | items for JEI's list, among them those no recipe makes. Asked on the server thread for each player the list is sent to; return the items as that player sees them (with your pack's model if their pack loaded). The same look is used wherever the item appears in a recipe sent to that player |
+| `describeRecipe(plugin, NamespacedKey recipe, List<Collection<ItemStack>> slots)` | what a registered recipe's slots really take, for a recipe registered with plain materials because the plugin checks the items itself. Shapeless: one entry per ingredient, in the order added; shaped: one per cell of the shape, row by row; cooking: exactly one. An empty entry leaves that slot as registered. At most 9 slots of 64 stacks |
+| `requestRefresh()` | send every player with the mod their list and recipes again (combined into one send on the next tick); only for changes while the server runs |
+
+* The interface is `com.dierks.craftbridge.api.CraftBridgeJei`, published in Bukkit's
+  `ServicesManager` beside `CraftBridgePack`. It only grows: new methods come with defaults, so
+  a plugin built against it keeps working (`API_VERSION` says which; 1 = 0.20.0).
+* Display only. Nothing here changes how a recipe matches, what crafting produces or what an
+  item is, and players without the mod are sent nothing.
+* A second call replaces the first; `null` (or an empty key list) removes. What a plugin
+  registered is ignored while it is disabled. A description that does not fit its recipe (the
+  wrong number of slots) is ignored and logged once; a function that throws is skipped and
+  logged once.
+* Without `registerIdentity`, an unnamed item is told apart by its custom data as a whole. That
+  is right unless the data also holds something that differs from stack to stack (an owner, a
+  counter); then name the key that is the item's id.
+* By reflection (no compile dependency), load the class through CraftBridge's class loader:
+
+```java
+Plugin cb = Bukkit.getPluginManager().getPlugin("CraftBridge");
+Class<?> api = Class.forName("com.dierks.craftbridge.api.CraftBridgeJei", true, cb.getClass().getClassLoader());
+Object jei = Bukkit.getServicesManager().load(api);   // null before 0.20
+api.getMethod("registerIdentity", Plugin.class, Collection.class).invoke(jei, this, keys);
+api.getMethod("registerItems", Plugin.class, Function.class).invoke(jei, this, items);
+api.getMethod("describeRecipe", Plugin.class, NamespacedKey.class, List.class).invoke(jei, this, key, slots);
+```
 
 ## Configuration
 
