@@ -13,6 +13,7 @@ The current version is **3**. Every payload starts with it as a VarInt.
 | 2 | 0.13 | storage panel pulls, `storage_ack` |
 | 2 | 0.14 | (compatible additions) `sort_request` and the `FLAG_SORT` hello bit: an older client ignores both |
 | 3 | 0.14 | `transfer_request` carries a craft count and "All but one" |
+| 3 | 0.20 | (compatible additions) `recipes`, the `FLAG_RECIPES` hello bit, and identity keys in `item_catalog` entries: an older half on either side sees none of them |
 
 **A mismatched pair degrades, it never misreads.** A v2 mod on a v3 server: its hello fails
 the server's version check, the server tells the player once in chat and in the console
@@ -43,7 +44,8 @@ checks its own network alongside the inventory.
 | `craftbridge:sort_request` | C→S | The player middle-clicked in a container screen: which menu id, which half |
 | `craftbridge:transfer_result` | S→C | Success, or the reason, for a transfer, a pull or a sort |
 | `craftbridge:session_end` | S→C | Drop the cached snapshot (close, teleport, death, out of range) |
-| `craftbridge:item_catalog` | S→C | Custom items, so JEI can give them their own tiles |
+| `craftbridge:item_catalog` | S→C | Custom items, so JEI can give them their own tiles, and how each is told apart |
+| `craftbridge:recipes` | S→C | The server's non-vanilla recipes with the exact stacks every slot takes, in parts (0.20; mod 0.5.0) |
 
 ### Hello flags
 
@@ -51,6 +53,7 @@ checks its own network alongside the inventory.
 |---|---|---|
 | 1 | `FLAG_PHANTOM_SLOTS_OFF` | the server has turned phantom slots off for this player (not set today: the `storage_ack` handshake decides) |
 | 2 | `FLAG_SORT` | a middle-click will sort for this player: sorting on, `sorting.middle-click.allowed`, `craftbridge.sort`, and their own toggle. Without it the mod leaves middle-click alone |
+| 4 | `FLAG_RECIPES` | the server sends `recipes` to clients that listen on that channel. A client that does not see it drops the recipes it stored for this server |
 
 A client ignores bits it does not know, so a new flag never needs a version bump; the
 server re-sends `hello` whenever a flag changes (a `/sort settings` toggle, a reload).
@@ -76,6 +79,45 @@ bytes choice...`.
 refuses a `containerId` that is not the menu open right now, then applies `/sort`'s rules;
 the answer is a `transfer_result` with the same `requestId`, whose message (possibly empty)
 the mod shows in chat.
+
+### `item_catalog`
+
+`varint version, varint count`, then per entry `bytes item, string displayName, varint keyCount,
+string key...`. The layout is unchanged since the catalog was added; what 0.20 defines is the
+keys, which say how stacks like the entry are told apart (`link.ItemIdentity`, the same file in
+both codebases):
+
+| Key | Meaning |
+|---|---|
+| `pdc:<namespace:key>` | a plugin named this persistent-data key (`CraftBridgeJei.registerIdentity`). Any stack carrying it is told apart by its value alone |
+| `data` | unnamed stacks of this entry's item are told apart by their `minecraft:custom_data` alone, not by every component (so not by `minecraft:item_model`) |
+
+No keys (all a server before 0.20 sends) means the rule every mod version has: the custom name,
+or else the whole component patch. A reader skips keys it does not know. The server only writes
+`data` for an item when no two catalog entries of that item share their custom data and differ
+in more than their model.
+
+### `recipes`
+
+`varint version, varint revision, varint part, varint parts, varint stackCount, bytes stack...,
+varint recipeCount`, then per recipe `string id, string kind, varint width, varint height,
+varint slotCount`, per slot `varint choiceCount, varint stackIndex...`, then `varint
+resultIndex, varint cookTime, varint experienceTimes1000`.
+
+* A set is split into `parts` payloads that share a `revision`; each part has its own stack
+  table and stands on its own. The client swaps the set in when the last part arrives; an empty
+  set is one part with no recipes.
+* `kind` is `shaped`, `shapeless`, `smelting`, `smoking`, `blasting` or `campfire`. Every kind
+  has the same layout, so a reader steps over one it does not know. Shaped: `width * height`
+  slots row by row, an empty slot for an empty cell. Cooking: one slot.
+* Stacks are item blobs (below), each once per part; slots and the result (count included)
+  refer to them by index.
+* A reader refuses a payload whose counts cannot be honest (more than 16 parts, 8192 stacks,
+  4096 recipes, 9 slots or 64 stacks in a slot) and skips a single entry that is wrong in
+  itself (`RecipeDisplay.problem`: an index outside the table, an unknown kind, a shape that
+  does not add up).
+* The server sends at most 2048 recipes in parts of about 256 KiB, 8 at most, and only to a
+  client that registered the channel. Nothing asks for it: it follows the hello.
 
 If no `hello` reply arrives, the mod does nothing at all — a vanilla server, or a server
 without CraftBridge, is simply a server where JEI behaves normally.

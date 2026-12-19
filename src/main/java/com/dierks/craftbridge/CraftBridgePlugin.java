@@ -7,7 +7,9 @@ import com.dierks.craftbridge.gui.MenuListener;
 import com.dierks.craftbridge.integration.ContainerAccess;
 import com.dierks.craftbridge.jei.JeiTransferFeature;
 import com.dierks.craftbridge.jei.RecipeSyncFeature;
+import com.dierks.craftbridge.link.JeiRegistrations;
 import com.dierks.craftbridge.link.LinkFeature;
+import com.dierks.craftbridge.api.CraftBridgeJei;
 import com.dierks.craftbridge.api.CraftBridgePack;
 import com.dierks.craftbridge.pack.PackSources;
 import com.dierks.craftbridge.pack.ResourcePackFeature;
@@ -38,6 +40,8 @@ public final class CraftBridgePlugin extends JavaPlugin {
     private final List<Feature> features = new ArrayList<>();
     /** Other plugins' pack sources and the glyph characters; kept across /craftbridge reload. */
     private PackSources packSources;
+    /** What other plugins registered for JEI (items, recipe slots, identity keys); kept across reload. */
+    private final JeiRegistrations jeiRegistrations = new JeiRegistrations();
     /** Set at ServerLoadEvent: every plugin has enabled (and registered its pack art). */
     private boolean serverLoaded;
 
@@ -50,6 +54,7 @@ public final class CraftBridgePlugin extends JavaPlugin {
         // Before any plugin that soft-depends on CraftBridge enables, so it finds the service.
         this.packSources = new PackSources(this);
         getServer().getServicesManager().register(CraftBridgePack.class, packSources, this, ServicePriority.Normal);
+        getServer().getServicesManager().register(CraftBridgeJei.class, jeiRegistrations, this, ServicePriority.Normal);
 
         getServer().getPluginManager().registerEvents(new MenuListener(this), this);
 
@@ -173,6 +178,11 @@ public final class CraftBridgePlugin extends JavaPlugin {
     /** The pack sources and glyphs other plugins use (the {@link CraftBridgePack} service). */
     public PackSources packSources() {
         return packSources;
+    }
+
+    /** What other plugins registered for JEI (the {@link CraftBridgeJei} service). */
+    public JeiRegistrations jeiRegistrations() {
+        return jeiRegistrations;
     }
 
     /** Whether ServerLoadEvent has fired: every plugin has enabled. */

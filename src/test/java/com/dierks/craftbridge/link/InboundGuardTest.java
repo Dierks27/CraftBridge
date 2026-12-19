@@ -116,4 +116,25 @@ class InboundGuardTest {
         assertThrows(IllegalArgumentException.class, () -> LinkProtocol.decodeClientHello(payload));
         assertTrue(InboundGuard.isVersionMismatch(payload));
     }
+
+    @Test
+    void packAnswersResendTheCatalogAFewTimesThenRarely() {
+        // A join is two or three answers (accepted and downloaded are not counted): never dropped.
+        InboundGuard guard = new InboundGuard();
+        long t = 3 * SECOND;
+        for (int i = 0; i < 3; i++) {
+            assertTrue(guard.allow(InboundGuard.Kind.PACK_ANSWER, t + i * (SECOND / 10)), "answer " + i);
+        }
+        // A client answering a hundred times a second for a minute buys a handful of re-sends.
+        int handled = 0;
+        for (int i = 0; i < 6000; i++) {
+            if (guard.allow(InboundGuard.Kind.PACK_ANSWER, t + SECOND + i * (SECOND / 100))) {
+                handled++;
+            }
+        }
+        assertTrue(handled <= 7, "handled " + handled);
+        // And it has nothing to do with the hello's own budget.
+        assertTrue(guard.allow(LinkProtocol.CHANNEL_HELLO, t));
+        assertTrue(guard.allow("craftbridge:recipes", t), "a channel the guard does not limit");
+    }
 }

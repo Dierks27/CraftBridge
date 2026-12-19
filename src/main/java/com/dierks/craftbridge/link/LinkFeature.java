@@ -2,6 +2,7 @@ package com.dierks.craftbridge.link;
 
 import com.dierks.craftbridge.CraftBridgePlugin;
 import com.dierks.craftbridge.items.CustomItemRegistry;
+import com.dierks.craftbridge.pack.ResourcePackFeature;
 import com.dierks.craftbridge.recipes.CustomRecipe;
 import com.dierks.craftbridge.recipes.RecipeFeature;
 import com.dierks.craftbridge.sort.SortFeature;
@@ -15,7 +16,6 @@ import com.dierks.craftbridge.workbench.StoragePull;
 import com.dierks.craftbridge.workbench.StorageScanner;
 import com.dierks.craftbridge.workbench.WorkbenchFeature;
 import org.bukkit.Bukkit;
-import org.bukkit.Keyed;
 import org.bukkit.Material;
 import org.bukkit.NamespacedKey;
 import org.bukkit.entity.Player;
@@ -23,6 +23,7 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.HandlerList;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.player.PlayerResourcePackStatusEvent;
 import org.bukkit.inventory.CraftingInventory;
 import org.bukkit.inventory.CraftingRecipe;
 import org.bukkit.inventory.InventoryView;
@@ -31,14 +32,11 @@ import org.bukkit.inventory.Recipe;
 import org.bukkit.inventory.RecipeChoice;
 import org.bukkit.inventory.ShapedRecipe;
 import org.bukkit.inventory.ShapelessRecipe;
-import org.bukkit.inventory.meta.ItemMeta;
-import org.bukkit.inventory.meta.SkullMeta;
 import org.bukkit.plugin.messaging.Messenger;
 import org.bukkit.plugin.messaging.PluginMessageListener;
 
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -67,21 +65,15 @@ public final class LinkFeature implements CraftBridgePlugin.Feature, PluginMessa
     private static final int PUSH_TICKS = 20;
     /** Encoded item blobs are the same bytes every time; keep the recent ones rather than re-encoding. */
     private static final int BLOB_CACHE_LIMIT = 4096;
-    /**
-     * How many custom items the catalog will carry. A textured head costs the best part of a
-     * kilobyte, and this whole thing goes out on join in one custom payload, so a server with a
-     * recipe-heavy plugin gets a bounded list and a warning rather than a refused packet.
-     */
-    private static final int CATALOG_LIMIT = 256;
-    /** A backstop on the recipe walk itself, so a misbehaving iterator cannot hang the join. */
-    private static final int RECIPE_SCAN_LIMIT = 20_000;
+    /** How long after a resource pack answer the items are sent again: other plugins hear it first. */
+    private static final int PACK_RESEND_TICKS = 20;
 
     private static final List<String> INCOMING = List.of(LinkProtocol.CHANNEL_HELLO, LinkProtocol.CHANNEL_RESYNC,
             LinkProtocol.CHANNEL_STORAGE_ACK, LinkProtocol.CHANNEL_PULL_REQUEST,
             LinkProtocol.CHANNEL_TRANSFER_REQUEST, LinkProtocol.CHANNEL_SORT_REQUEST);
     private static final List<String> OUTGOING = List.of(LinkProtocol.CHANNEL_HELLO, LinkProtocol.CHANNEL_STORAGE,
             LinkProtocol.CHANNEL_TRANSFER_RESULT, LinkProtocol.CHANNEL_SESSION_END,
-            LinkProtocol.CHANNEL_ITEM_CATALOG);
+            LinkProtocol.CHANNEL_ITEM_CATALOG, LinkProtocol.CHANNEL_RECIPES);
 
     private final CraftBridgePlugin plugin;
     private final Map<UUID, Linked> linked = new HashMap<>();
@@ -97,6 +89,12 @@ public final class LinkFeature implements CraftBridgePlugin.Feature, PluginMessa
     private final java.util.Set<UUID> toldMismatch = new java.util.HashSet<>();
     private final Map<ItemStack, byte[]> blobCache = new LinkedHashMap<>();
     private ItemBlobs blobs;
+    /** Builds each player's item catalog and recipes; null until enabled. */
+    private JeiDisplays displays;
+    /** A re-send to everyone is already queued for the next tick. */
+    private boolean refreshQueued;
+    /** Players whose items are about to be sent again because their client answered a resource pack. */
+    private final java.util.Set<UUID> packResends = new java.util.HashSet<>();
     /** Null when the menu ids could not be read: middle-click sorting is then never offered. */
     private MenuIds menus;
     private int task = -1;
@@ -138,6 +136,8 @@ public final class LinkFeature implements CraftBridgePlugin.Feature, PluginMessa
         if (blobs == null) {
             return; // already logged; the plugin runs on without the link
         }
+        displays = new JeiDisplays(plugin, blobs, this::blob, plugin.jeiRegistrations());
+        plugin.jeiRegistrations().onRefresh(this::refreshSoon);
         menus = MenuIds.create(plugin);
         Messenger messenger = plugin.getServer().getMessenger();
         for (String channel : INCOMING) {
@@ -160,6 +160,54 @@ public final class LinkFeature implements CraftBridgePlugin.Feature, PluginMessa
         if (recipes != null) {
             recipes.registry().onChange(this::resendCatalogs);
         }
+    }
+
+    /**
+     * Another plugin's items or recipes changed ({@code CraftBridgeJei.requestRefresh}): send
+     * everyone theirs again on the next tick, once, however many asked.
+     */
+    private void refreshSoon() {
+        if (task == -1 || refreshQueued || !plugin.isEnabled()) {
+            return;
+        }
+        refreshQueued = true;
+        plugin.getServer().getScheduler().runTask(plugin, () -> {
+            refreshQueued = false;
+            resendCatalogs();
+        });
+    }
+
+    /**
+     * A linked player's client answered a resource pack. Whether they see the pack's models
+     * decides how their items are drawn, so their catalog and recipes are sent again, a moment
+     * later: the plugins that dress items by pack status hear the same event and act on it first.
+     */
+    @EventHandler
+    public void onPackStatus(PlayerResourcePackStatusEvent event) {
+        Player player = event.getPlayer();
+        switch (event.getStatus()) {
+            case ACCEPTED, DOWNLOADED -> {
+                return; // still on its way
+            }
+            default -> {
+            }
+        }
+        UUID id = player.getUniqueId();
+        if (!linked.containsKey(id) || packResends.contains(id)) {
+            return; // not linked, or a re-send for an earlier answer is already on its way
+        }
+        // The client decides how often it answers a pack, and each re-send is a whole catalog:
+        // budgeted like every other thing a client can make the server do.
+        if (!guards.computeIfAbsent(id, key -> new InboundGuard()).allow(InboundGuard.Kind.PACK_ANSWER, System.nanoTime())) {
+            return;
+        }
+        packResends.add(id);
+        plugin.getServer().getScheduler().runTaskLater(plugin, () -> {
+            packResends.remove(id);
+            if (task != -1 && player.isOnline() && linked.containsKey(id)) {
+                sendCatalog(player);
+            }
+        }, PACK_RESEND_TICKS);
     }
 
     /** Send every linked player the catalog again (the recipes or custom items changed). */
@@ -208,6 +256,7 @@ public final class LinkFeature implements CraftBridgePlugin.Feature, PluginMessa
             task = -1;
         }
         HandlerList.unregisterAll(this);
+        plugin.jeiRegistrations().onRefresh(null);
         // A reload owes every linked client a goodbye, but at shutdown Paper has already
         // flipped isEnabled() to false and sending would throw. The client reads the
         // disconnect as the end of its session anyway, so there is nothing to say.
@@ -235,6 +284,7 @@ public final class LinkFeature implements CraftBridgePlugin.Feature, PluginMessa
         linked.clear();
         combos.clear();
         guards.clear();
+        packResends.clear();
         toldMismatch.clear();
         blobCache.clear();
     }
@@ -303,6 +353,7 @@ public final class LinkFeature implements CraftBridgePlugin.Feature, PluginMessa
         linked.remove(event.getPlayer().getUniqueId());
         guards.remove(event.getPlayer().getUniqueId());
         toldMismatch.remove(event.getPlayer().getUniqueId());
+        packResends.remove(event.getPlayer().getUniqueId());
     }
 
     // ---- incoming --------------------------------------------------------------------
@@ -390,7 +441,9 @@ public final class LinkFeature implements CraftBridgePlugin.Feature, PluginMessa
      */
     private int helloFlags(Player player) {
         SortFeature sort = plugin.feature(SortFeature.class);
-        return menus != null && sort != null && sort.middleClickOffered(player) ? LinkProtocol.FLAG_SORT : 0;
+        int flags = menus != null && sort != null && sort.middleClickOffered(player) ? LinkProtocol.FLAG_SORT : 0;
+        // Always: a client that does not see this flag drops the recipes it kept from before.
+        return flags | LinkProtocol.FLAG_RECIPES;
     }
 
     /**
@@ -537,127 +590,88 @@ public final class LinkFeature implements CraftBridgePlugin.Feature, PluginMessa
     // ---- the item catalog ------------------------------------------------------------
 
     /**
-     * Every custom item on this server: CraftBridge's own blocks, its own recipes' results,
-     * every custom item defined in {@code /recipe items}, and the result of every other
-     * plugin's recipe. They are renamed vanilla items carrying
-     * plugin data rather than registry entries of their own, so JEI has no tile for them and
-     * nothing to look a recipe up from until it is told they exist.
+     * Every custom item on this server, and its recipes as they really are: CraftBridge's own
+     * blocks, its own recipes' results, every custom item defined in {@code /recipe items},
+     * what other plugins listed through {@code CraftBridgeJei}, and the results and exact
+     * ingredients of every other plugin's recipes. They are vanilla items carrying plugin data
+     * rather than registry entries of their own, so JEI has no tile for them and nothing to
+     * look a recipe up from until it is told they exist.
      *
-     * <p>This catalog is the <em>only</em> thing that puts such an item in JEI's list. Syncing
+     * <p>The catalog is the <em>only</em> thing that puts such an item in JEI's list. Syncing
      * a recipe is not enough on its own: an item nobody told the client about has no tile, no
      * search entry and no [+], however perfectly its recipe arrived. That is why the list has
      * to reach past CraftBridge's own handful of items — a mailbox another plugin registered a
      * recipe for is an item a player is meant to be able to make, and it belongs here.
+     *
+     * <p>Built per player and per send ({@link JeiDisplays}): how an item is drawn depends on
+     * whether that player's client loaded the resource pack. It is one pass over the recipe
+     * list, and the blobs it encodes are the ones {@link #blobCache} already holds after the
+     * first player. The recipes go only to a client that listens for them; an older mod gets
+     * the catalog as 0.19 built it and nothing it does not know.
      */
     private void sendCatalog(Player player) {
-        // Keyed by the stack so the same result reached by three recipes is catalogued once.
-        Map<ItemStack, LinkProtocol.CatalogEntry> entries = new LinkedHashMap<>();
+        if (displays == null) {
+            return;
+        }
+        List<ItemStack> own = new ArrayList<>();
         WorkbenchFeature workbench = plugin.feature(WorkbenchFeature.class);
         if (workbench != null) {
             for (BlockKind kind : BlockKind.values()) {
-                add(entries, workbench.items().placeItem(kind, 1));
+                own.add(workbench.items().placeItem(kind, 1));
             }
             if (workbench.golems() != null) {
-                add(entries, workbench.golems().markerItem(1));
+                own.add(workbench.golems().markerItem(1));
             }
         }
         RecipeFeature recipes = plugin.feature(RecipeFeature.class);
         if (recipes != null) {
             for (CustomRecipe recipe : recipes.store().all().values()) {
-                add(entries, recipe.result());
+                own.add(recipe.result());
             }
             // Every defined custom item too, not only those some recipe makes: an item that is
             // only an ingredient, or that has no recipe yet, still needs a JEI tile of its own.
-            for (ItemStack item : recipes.customItems().allStacks()) {
-                add(entries, item);
-            }
+            own.addAll(recipes.customItems().allStacks());
         }
-        addEveryOtherPluginsResults(entries);
-        if (entries.isEmpty()) {
-            return;
-        }
-        send(player, LinkProtocol.CHANNEL_ITEM_CATALOG,
-                LinkProtocol.encode(new LinkProtocol.ItemCatalog(List.copyOf(entries.values()))));
-        plugin.debug("CraftBridge client link: sent " + entries.size() + " custom item(s) to " + player.getName());
-    }
-
-    /**
-     * The result of every recipe on the server that is not vanilla's, so long as it is an item
-     * the server dressed up rather than an ordinary one.
-     *
-     * <p>Walked per join rather than cached: it is one pass over the recipe list and the blobs
-     * it encodes are the ones {@link #blobCache} already holds after the first player.
-     */
-    private void addEveryOtherPluginsResults(Map<ItemStack, LinkProtocol.CatalogEntry> entries) {
-        int before = entries.size();
+        ResourcePackFeature pack = plugin.feature(ResourcePackFeature.class);
+        boolean takesRecipes = player.getListeningPluginChannels().contains(LinkProtocol.CHANNEL_RECIPES);
+        JeiDisplays.Built built;
         try {
-            Iterator<Recipe> recipes = Bukkit.recipeIterator();
-            // Bounded independently of the iterator: a next() that throws without advancing
-            // would otherwise spin here forever, and this runs on the main thread.
-            for (int seen = 0; seen < RECIPE_SCAN_LIMIT && entries.size() < CATALOG_LIMIT
-                    && recipes.hasNext(); seen++) {
-                ItemStack result;
-                try {
-                    // A recipe another plugin registered badly throws from next(), not from
-                    // hasNext(), so one bad entry must not cost us the rest of the list.
-                    Recipe recipe = recipes.next();
-                    if (!(recipe instanceof Keyed keyed) || "minecraft".equals(keyed.getKey().getNamespace())) {
-                        continue;
-                    }
-                    result = recipe.getResult();
-                } catch (RuntimeException ex) {
-                    continue;
-                }
-                if (isDressedUp(result)) {
-                    add(entries, result);
-                }
-            }
+            built = displays.build(player, own, pack != null && pack.seesModels(player), takesRecipes);
         } catch (RuntimeException | LinkageError ex) {
-            // Whatever we gathered before it went wrong is still worth sending.
-            plugin.debug("CraftBridge client link: stopped reading the server's recipes (" + ex + ")");
-        }
-        int added = entries.size() - before;
-        if (added > 0) {
-            plugin.debug("CraftBridge client link: catalogued " + added
-                    + " custom item(s) from other plugins' recipes");
-        }
-        if (entries.size() >= CATALOG_LIMIT) {
-            plugin.getLogger().warning("CraftBridge client link: the item catalog stopped at its "
-                    + CATALOG_LIMIT + "-item limit; custom items past that will not appear in JEI.");
-        }
-    }
-
-    /**
-     * Is this the plugin's invention rather than an ordinary item? A recipe whose result is a
-     * plain torch needs no entry: JEI has a tile for a torch already, and adding a second one
-     * would only clutter the list. Only a stack the server dressed up — a name, lore, plugin
-     * data, a head texture, a model — is something JEI cannot know about on its own.
-     */
-    private static boolean isDressedUp(ItemStack stack) {
-        if (Items.isEmpty(stack)) {
-            return false;
-        }
-        ItemMeta meta = stack.getItemMeta();
-        if (meta == null) {
-            return false;
-        }
-        if (meta.hasDisplayName() || meta.hasLore() || meta.hasCustomModelData()) {
-            return true;
-        }
-        if (!meta.getPersistentDataContainer().isEmpty()) {
-            return true;
-        }
-        return meta instanceof SkullMeta skull && skull.getPlayerProfile() != null;
-    }
-
-    private void add(Map<ItemStack, LinkProtocol.CatalogEntry> entries, ItemStack stack) {
-        if (Items.isEmpty(stack) || entries.size() >= CATALOG_LIMIT) {
+            plugin.getLogger().warning("CraftBridge client link: could not build " + player.getName()
+                    + "'s item catalog (" + ex + "); their JEI keeps what it had.");
             return;
         }
-        ItemStack one = stack.clone();
-        one.setAmount(1);
-        entries.computeIfAbsent(one, key ->
-                new LinkProtocol.CatalogEntry(blob(key), Items.describe(key), List.of()));
+        if (built.catalogDropped() > 0) {
+            plugin.getLogger().warning("CraftBridge client link: the item catalog is full (" + JeiDisplays.CATALOG_LIMIT
+                    + " items, " + JeiDisplays.CATALOG_BYTES / 1024 + " KiB); " + built.catalogDropped()
+                    + " custom item(s) will not appear in JEI.");
+        }
+        int items = 0;
+        if (built.catalog() != null) {
+            items = built.catalog().entries().size();
+            send(player, LinkProtocol.CHANNEL_ITEM_CATALOG, LinkProtocol.encode(built.catalog()));
+        }
+        int sent = 0;
+        int bytes = 0;
+        if (built.recipes() != null) {
+            if (built.recipes().dropped() > 0) {
+                plugin.getLogger().warning("CraftBridge client link: " + built.recipes().dropped()
+                        + " recipe(s) did not fit in what is sent to JEI and keep their plain look there.");
+            }
+            for (LinkProtocol.Recipes part : built.recipes().parts()) {
+                byte[] payload = LinkProtocol.encode(part);
+                if (payload.length > Messenger.MAX_MESSAGE_SIZE) {
+                    continue; // cannot happen under PART_BYTES; never hand Bukkit a payload it throws on
+                }
+                send(player, LinkProtocol.CHANNEL_RECIPES, payload);
+                bytes += payload.length;
+            }
+            sent = built.recipes().recipes();
+        }
+        plugin.debug("CraftBridge client link: sent " + player.getName() + " " + items + " custom item(s)"
+                + (takesRecipes ? " and " + sent + " recipe(s) with exact ingredients (" + bytes + " bytes)"
+                : "; their mod does not take recipes"));
     }
 
     // ---- transfers -------------------------------------------------------------------
@@ -922,7 +936,7 @@ public final class LinkFeature implements CraftBridgePlugin.Feature, PluginMessa
             if (!(recipe instanceof CraftingRecipe crafting)) {
                 return null;
             }
-            return fromRecipe(crafting, keys);
+            return fromRecipe(crafting, keys, plugin.jeiRegistrations().described(key));
         }
         if (request.slots() == null || request.slots().isEmpty()) {
             return null;
@@ -941,17 +955,31 @@ public final class LinkFeature implements CraftBridgePlugin.Feature, PluginMessa
         return slots;
     }
 
-    private static List<GridPlanner.Slot> fromRecipe(CraftingRecipe recipe, List<ItemStack> keys) {
+    /**
+     * @param described how the recipe's plugin described its slots ({@code CraftBridgeJei.describeRecipe}),
+     *                  or null. A described slot is filled only with the items it was described
+     *                  with: the registered choice of such a recipe is a bare material (its plugin
+     *                  checks the items itself when the craft is made), and filling "Batter" with
+     *                  any bone meal in range would lay out a grid that crafts nothing
+     */
+    private List<GridPlanner.Slot> fromRecipe(CraftingRecipe recipe, List<ItemStack> keys,
+                                              JeiRegistrations.Described described) {
         List<GridPlanner.Slot> slots = new ArrayList<>();
         if (recipe instanceof ShapedRecipe shaped) {
             String[] shape = shaped.getShape();
             Map<Character, RecipeChoice> choices = shaped.getChoiceMap();
+            int width = 0;
+            for (String line : shape) {
+                width = Math.max(width, line.length());
+            }
+            boolean fits = described != null && described.slots().size() == width * shape.length;
             for (int row = 0; row < shape.length; row++) {
                 String line = shape[row];
                 for (int col = 0; col < line.length(); col++) {
                     RecipeChoice choice = choices.get(line.charAt(col));
                     if (choice != null) {
-                        slots.add(new GridPlanner.Slot(row * 3 + col, matching(keys, accepts(choice))));
+                        List<ItemStack> told = fits ? described.slots().get(row * width + col) : List.of();
+                        slots.add(new GridPlanner.Slot(row * 3 + col, matching(keys, accepts(choice, told))));
                     }
                 }
             }
@@ -959,15 +987,54 @@ public final class LinkFeature implements CraftBridgePlugin.Feature, PluginMessa
         }
         if (recipe instanceof ShapelessRecipe shapeless) {
             List<RecipeChoice> choices = shapeless.getChoiceList();
+            boolean fits = described != null && described.slots().size() == choices.size();
             for (int i = 0; i < choices.size() && i < 9; i++) {
                 RecipeChoice choice = choices.get(i);
                 if (choice != null) {
-                    slots.add(new GridPlanner.Slot(i, matching(keys, accepts(choice))));
+                    List<ItemStack> told = fits ? described.slots().get(i) : List.of();
+                    slots.add(new GridPlanner.Slot(i, matching(keys, accepts(choice, told))));
                 }
             }
             return slots;
         }
         return null;
+    }
+
+    /** {@link #accepts(RecipeChoice)}, narrowed to the stacks a plugin described the slot with, if it did. */
+    private java.util.function.Predicate<ItemStack> accepts(RecipeChoice choice, List<ItemStack> told) {
+        java.util.function.Predicate<ItemStack> registered = accepts(choice);
+        if (told.isEmpty()) {
+            return registered;
+        }
+        // The slot's own rules: the keys plugins named, and custom data for everything unnamed.
+        List<ItemIdentity.Facts> wanted = new ArrayList<>();
+        java.util.Set<String> items = new java.util.HashSet<>();
+        for (ItemStack stack : told) {
+            ItemIdentity.Facts facts = blobs.facts(stack);
+            wanted.add(facts);
+            items.add(facts.item());
+        }
+        ItemIdentity.Rules rules = new ItemIdentity.Rules(plugin.jeiRegistrations().identityKeys(), items);
+        return key -> {
+            if (!choice.test(key)) {
+                return false;
+            }
+            ItemIdentity.Facts have = blobs.facts(key);
+            ItemIdentity.Key haveKey = ItemIdentity.key(have, rules);
+            for (ItemIdentity.Facts want : wanted) {
+                ItemIdentity.Key wantKey = ItemIdentity.key(want, rules);
+                if (wantKey.subtype() == null) {
+                    // Described as the plain item: anything of that item no plugin has tagged,
+                    // and then only what the registered choice would take anyway.
+                    if (want.item().equals(have.item()) && have.data() == null && registered.test(key)) {
+                        return true;
+                    }
+                } else if (wantKey.equals(haveKey)) {
+                    return true;
+                }
+            }
+            return false;
+        };
     }
 
     /**

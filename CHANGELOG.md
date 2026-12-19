@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.20.0
+
+JEI shows the server's custom items and their recipes the way a mod's would be shown, for players
+with CraftBridge-Client 0.5.0. Nothing changes for players without the mod, and 0.4.0 keeps
+working as it did (the link protocol is still version 3).
+
+* **Real ingredients in JEI.** Every crafting, furnace, smoker, blast furnace and campfire recipe
+  that is not vanilla's is sent to the mod with the exact item each slot takes, on the new
+  `craftbridge:recipes` channel. A Brownie shows Batter and Chocolate, not bone meal and bricks;
+  Fried Chicken is cooked from Breaded Chicken, not a rabbit hide. Exact ingredients are read
+  from `RecipeChoice.ExactChoice`; `fabric:recipe_sync` is unchanged and still carries the plain
+  copy for everyone else.
+* **A tile for every custom item.** The catalog now also lists the exact ingredients of those
+  recipes and the items other plugins register (crops, seeds: things no recipe makes). Up to 512
+  items (was 256), with a byte limit.
+* **One item, whichever look it has.** Each catalog entry says how its stacks are told apart. An
+  unnamed item carrying plugin data is told apart by that data and no longer by its resource-pack
+  model, so "show recipe" on a held food matches its tile and its recipes with the pack on or off.
+  Named items and textured heads are keyed as before.
+* **The look each player sees.** Items are sent per player: with the pack's model for a player
+  whose client loaded the pack, without it for everyone else, and again when a pack answer
+  arrives later.
+* **For other plugins: `CraftBridgeJei`**, a second small service beside `CraftBridgePack`:
+  `registerIdentity(plugin, keys)`, `registerItems(plugin, player -> items)`,
+  `describeRecipe(plugin, recipeKey, slots)`, `requestRefresh()`. JDK and Bukkit types only, so
+  it can be called by reflection. See "For plugin authors" in the README.
+* A Linked Workbench `[+]` for a recipe a plugin described fills the described slots with those
+  items only.
+* The hello carries a new flag (`FLAG_RECIPES`); `docs/link-protocol.md` has the new message and
+  the catalog keys. No new settings.
+
 ## 0.19.0
 
 CraftBridge's pack becomes the server's one pack. Everything that worked before works the same:

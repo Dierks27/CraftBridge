@@ -211,4 +211,138 @@ class LinkProtocolTest {
         assertTrue(bytes < 1024 * 1024, "2000 types took " + bytes + " bytes");
         assertTrue(bytes > 2000 * 24, "sanity: the item blobs must actually be in there");
     }
+
+    // ---- 0.20: recipes with exact ingredients, and how catalog items are told apart ----
+
+    private static LinkProtocol.Recipes someRecipes() {
+        return new LinkProtocol.Recipes(-77, 0, 1, List.of(item(1), item(2), item(3)), List.of(
+                new LinkProtocol.RecipeDisplay("homecraftmanagement:brownie", LinkProtocol.KIND_SHAPELESS, 0, 0,
+                        List.of(List.of(0), List.of(1), List.of(1)), 2, 0, 0),
+                new LinkProtocol.RecipeDisplay("homecraftmanagement:fried_chicken_smoker", LinkProtocol.KIND_SMOKING,
+                        0, 0, List.of(List.of(0, 1)), 2, 100, 350),
+                new LinkProtocol.RecipeDisplay("craftbridge:shaped", LinkProtocol.KIND_SHAPED, 2, 2,
+                        List.of(List.of(0), List.of(), List.of(), List.of(1)), 2, 0, 0)));
+    }
+
+    @Test
+    void recipesRoundTrip() {
+        LinkProtocol.Recipes sent = someRecipes();
+        LinkProtocol.Recipes got = LinkProtocol.decodeRecipes(LinkProtocol.encode(sent));
+        assertEquals(-77, got.revision());
+        assertEquals(0, got.part());
+        assertEquals(1, got.parts());
+        assertEquals(3, got.stacks().size());
+        assertArrayEquals(item(3), got.stacks().get(2));
+        assertEquals(sent.recipes(), got.recipes());
+        assertTrue(got.recipes().get(0).crafting());
+        assertTrue(got.recipes().get(1).cooking());
+        for (LinkProtocol.RecipeDisplay recipe : got.recipes()) {
+            assertEquals(null, recipe.problem(got.stacks().size()), recipe.id());
+        }
+    }
+
+    @Test
+    void theRecipesLayoutIsPinned() {
+        // version, revision, part, parts, stack count, [len, bytes]..., recipe count, then per
+        // recipe: id, kind, width, height, slot count, [choice count, index...]..., result,
+        // cook time, experience x 1000
+        assertArrayEquals(new byte[]{
+                        3, 9, 0, 1,
+                        2, 1, 7, 1, 8,
+                        1, 3, 'a', ':', 'b', 8, 's', 'm', 'e', 'l', 't', 'i', 'n', 'g', 0, 0,
+                        1, 1, 0,
+                        1, (byte) 200, 1, (byte) 0xDE, 2},
+                LinkProtocol.encode(new LinkProtocol.Recipes(9, 0, 1, List.of(new byte[]{7}, new byte[]{8}),
+                        List.of(new LinkProtocol.RecipeDisplay("a:b", LinkProtocol.KIND_SMELTING, 0, 0,
+                                List.of(List.of(0)), 1, 200, 350)))));
+    }
+
+    @Test
+    void aWrongEntryIsReportedAndCostsNothingElse() {
+        LinkProtocol.Recipes got = LinkProtocol.decodeRecipes(LinkProtocol.encode(new LinkProtocol.Recipes(1, 0, 1,
+                List.of(item(1), item(2)), List.of(
+                new LinkProtocol.RecipeDisplay("a:good", LinkProtocol.KIND_SHAPELESS, 0, 0, List.of(List.of(0)), 1, 0, 0),
+                new LinkProtocol.RecipeDisplay("a:bad_index", LinkProtocol.KIND_SHAPELESS, 0, 0, List.of(List.of(5)), 1, 0, 0),
+                new LinkProtocol.RecipeDisplay("a:bad_result", LinkProtocol.KIND_SHAPELESS, 0, 0, List.of(List.of(0)), 9, 0, 0),
+                new LinkProtocol.RecipeDisplay("a:newer_kind", "stonecutting", 0, 0, List.of(List.of(0)), 1, 0, 0),
+                new LinkProtocol.RecipeDisplay("a:bad_shape", LinkProtocol.KIND_SHAPED, 2, 2, List.of(List.of(0)), 1, 0, 0),
+                new LinkProtocol.RecipeDisplay("a:two_inputs", LinkProtocol.KIND_CAMPFIRE, 0, 0,
+                        List.of(List.of(0), List.of(1)), 1, 100, 0),
+                new LinkProtocol.RecipeDisplay("a:all_empty", LinkProtocol.KIND_SHAPELESS, 0, 0, List.of(List.of()), 1, 0, 0),
+                new LinkProtocol.RecipeDisplay("nokey", LinkProtocol.KIND_SHAPELESS, 0, 0, List.of(List.of(0)), 1, 0, 0),
+                new LinkProtocol.RecipeDisplay("a:also_good", LinkProtocol.KIND_BLASTING, 0, 0, List.of(List.of(1)), 0, 50, 100)))));
+        assertEquals(9, got.recipes().size(), "the framing carries every entry, right or wrong");
+        List<String> usable = new ArrayList<>();
+        for (LinkProtocol.RecipeDisplay recipe : got.recipes()) {
+            if (recipe.problem(got.stacks().size()) == null) {
+                usable.add(recipe.id());
+            }
+        }
+        assertEquals(List.of("a:good", "a:also_good"), usable);
+    }
+
+    @Test
+    void recipeCountsThatCannotBeHonestRefuseThePayload() {
+        // version, revision, part, parts, then a stack count of 200,000
+        assertThrows(IllegalArgumentException.class,
+                () -> LinkProtocol.decodeRecipes(new byte[]{3, 1, 0, 1, (byte) 0xC0, (byte) 0x9A, 0x0C}));
+        // part 3 of 2, and 0 parts, and more parts than a set may have
+        assertThrows(IllegalArgumentException.class, () -> LinkProtocol.decodeRecipes(new byte[]{3, 1, 3, 2, 0, 0}));
+        assertThrows(IllegalArgumentException.class, () -> LinkProtocol.decodeRecipes(new byte[]{3, 1, 0, 0, 0, 0}));
+        assertThrows(IllegalArgumentException.class, () -> LinkProtocol.decodeRecipes(
+                new byte[]{3, 1, 0, (byte) (LinkProtocol.MAX_RECIPE_PARTS + 1), 0, 0}));
+        // ten slots, and a slot listing more stacks than a slot may
+        assertThrows(IllegalArgumentException.class, () -> LinkProtocol.decodeRecipes(
+                new byte[]{3, 1, 0, 1, 0, 1, 3, 'a', ':', 'b', 1, 'k', 0, 0, 10}));
+        assertThrows(IllegalArgumentException.class, () -> LinkProtocol.decodeRecipes(
+                new byte[]{3, 1, 0, 1, 0, 1, 3, 'a', ':', 'b', 1, 'k', 0, 0, 1, (byte) (LinkProtocol.MAX_SLOT_CHOICES + 1)}));
+    }
+
+    @Test
+    void truncatedOrMismatchedRecipesAreRejected() {
+        byte[] payload = LinkProtocol.encode(someRecipes());
+        for (int cut = 1; cut < payload.length; cut += 7) {
+            byte[] shorter = java.util.Arrays.copyOf(payload, payload.length - cut);
+            assertThrows(IllegalArgumentException.class, () -> LinkProtocol.decodeRecipes(shorter), "cut " + cut);
+        }
+        payload[0] = (byte) (LinkProtocol.VERSION + 1);
+        assertThrows(IllegalArgumentException.class, () -> LinkProtocol.decodeRecipes(payload));
+    }
+
+    @Test
+    void theRecipesFlagIsABitOlderClientsIgnore() {
+        assertEquals(0, LinkProtocol.FLAG_RECIPES & (LinkProtocol.FLAG_SORT | LinkProtocol.FLAG_PHANTOM_SLOTS_OFF));
+        LinkProtocol.ServerHello hello = LinkProtocol.decodeServerHello(
+                LinkProtocol.encode(new LinkProtocol.ServerHello("0.20.0", LinkProtocol.FLAG_RECIPES)));
+        assertTrue(hello.sendsRecipes());
+        assertFalse(hello.sortAllowed(), "what a 0.4.0 client, which reads bits 1 and 2, sees");
+        assertFalse(hello.phantomSlotsOff());
+        assertFalse(new LinkProtocol.ServerHello("0.19.0", LinkProtocol.FLAG_SORT).sendsRecipes(),
+                "what this client sees from a 0.19 server");
+        // Same layout as ever: version, string, flags.
+        assertArrayEquals(new byte[]{(byte) LinkProtocol.VERSION, 4, '0', '.', '2', '0', 6},
+                LinkProtocol.encode(new LinkProtocol.ServerHello("0.20", LinkProtocol.FLAG_SORT | LinkProtocol.FLAG_RECIPES)));
+    }
+
+    @Test
+    void theProtocolVersionDidNotChangeFor020() {
+        // 0.20 only adds: a channel an older mod never listens on, a hello bit it ignores, and
+        // catalog keys it never read. Bumping the version would cut a 0.4.0 mod off for nothing.
+        assertEquals(3, LinkProtocol.VERSION);
+    }
+
+    @Test
+    void theCatalogLayoutIsPinnedSoOldAndNewReadEachOther() {
+        // version, count, then per entry: item blob, name, key count, keys. A 0.19 server always
+        // wrote a key count of 0; a 0.4.0 client reads and discards whatever keys there are.
+        byte[] from019 = {3, 1, 2, 9, 9, 5, 'P', 'i', 'z', 'z', 'a', 0};
+        LinkProtocol.ItemCatalog old = LinkProtocol.decodeItemCatalog(from019);
+        assertEquals(List.of(), old.entries().get(0).distinguishingKeys());
+        assertArrayEquals(from019, LinkProtocol.encode(new LinkProtocol.ItemCatalog(List.of(
+                new LinkProtocol.CatalogEntry(new byte[]{9, 9}, "Pizza", List.of())))));
+        LinkProtocol.ItemCatalog marked = LinkProtocol.decodeItemCatalog(LinkProtocol.encode(
+                new LinkProtocol.ItemCatalog(List.of(new LinkProtocol.CatalogEntry(new byte[]{9, 9}, "Pizza",
+                        List.of(LinkProtocol.IDENTITY_PDC + "homecraftmanagement:food", LinkProtocol.IDENTITY_DATA))))));
+        assertEquals(List.of("pdc:homecraftmanagement:food", "data"), marked.entries().get(0).distinguishingKeys());
+    }
 }
