@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.20.1
+
+* **A CraftBridge update no longer changes the pack by itself.** The pack's description named the
+  plugin's version ("Server pack, built by CraftBridge 0.20.0"), and the description is part of the
+  zip. So every update changed the pack's SHA-1 even when no art changed, and a server that hosts
+  the zip itself (`resource-pack.url`) had clients failing the download until the new zip was
+  uploaded. The description is now "Server pack, built by CraftBridge". **This update changes the
+  pack one last time: with `resource-pack.url`, upload the new zip once.** After that, only a
+  change to the art (or to CraftBridge's own pack files) changes it.
+
 ## 0.20.0
 
 JEI shows the server's custom items and their recipes the way a mod's would be shown, for players

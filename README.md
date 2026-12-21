@@ -767,8 +767,10 @@ Choose one:
   built itself: a client refuses a file that differs (for example an upload from an older
   CraftBridge) and keeps the plain blocks. At startup CraftBridge also downloads the file at the
   URL once and logs whether it is current; a mismatch logs *"the uploaded pack is out of date:
-  upload plugins/CraftBridge/pack/craftbridge-java.zip"*. **After every CraftBridge update, and
-  every `/craftbridge reload` that changed the custom item art, upload the new zip.** A pack with
+  upload plugins/CraftBridge/pack/craftbridge-java.zip"*. **After every change to the art (a
+  `/craftbridge reload` or a plugin update that changed it), upload the new zip.** Since 0.20.1 a
+  CraftBridge update alone no longer changes the pack, unless its notes say its own pack files
+  changed; the startup check below tells you either way. A pack with
   no custom item art is the same as 0.14's (same SHA-1), so updating from 0.14 alone needs no
   upload.
 * **The built-in web server (`resource-pack.host`).** Off by default. `host.enabled: true`

@@ -303,7 +303,9 @@ public final class ResourcePackFeature implements CraftBridgePlugin.Feature, Lis
             int[] format = packFormat(ownFiles.get("pack.mcmeta"));
             PackAssembler.Result result = PackAssembler.assemble(sources, new PackAssembler.Settings(
                     plugin.config().resourcePackPriority(), format[0], format[1],
-                    "Server pack, built by CraftBridge " + plugin.getPluginMeta().getVersion()),
+                    // No version in it (0.20.1): the description is part of the zip, so naming the version made every
+                    // CraftBridge update change the pack's SHA-1, and a server hosting the zip had to upload it again.
+                    "Server pack, built by CraftBridge"),
                     plugin.packSources().glyphStore()::codepoint);
             report(result, problems);
             assembled = result;
