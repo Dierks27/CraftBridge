@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+No new commands or settings, and no change to the link protocol; no new version of the mod is
+needed for any of this.
+
+* **JEI no longer says "This Paper server does not provide recipes to JEI" on every join.** The
+  server sends the recipe packet JEI starts on in the middle of the join, before a plugin is told
+  of the player, and CraftBridge sent the recipe sync a moment after it. So JEI started with the
+  client's own recipes, said so in chat, and started again when the sync came. The sync now goes
+  out directly ahead of that packet, as on a Fabric server, to every client whose brand is Fabric.
+  JEI starts once, with the server's recipes. On a server without CraftBridge the message still
+  comes, and is still true.
+* **Nothing is held back or put off for this.** The server's recipe packet always goes out as it
+  did, whatever happens to the sync, so JEI cannot be left without its start. A client that was not
+  sent the sync this way (another brand, a Paper build this does not fit) gets it a moment after
+  the join, as before.
+* **One JEI start less after every server start, for players with the mod.** An ingredient made
+  from a tag ("any wool") was listed in another order each time the server started, which the mod
+  took for changed recipes. The order is now always the same.
+* A player's first join with the mod, and the first after the custom items or their recipes really
+  changed, still starts JEI a second time: the mod asks for the items only once it is in the world.
+* A Fabric client without the Fabric API's recipe sync is sent the payload (usually 100 to 200 KB)
+  as well, once per join, and ignores it.
+
 ## 0.20.2
 
 Fixes from a check with a real 26.3 client (Fabric, JEI 31.17). No new commands, no change to

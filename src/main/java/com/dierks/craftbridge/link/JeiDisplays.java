@@ -30,6 +30,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
 
@@ -417,8 +418,8 @@ final class JeiDisplays {
                 }
             }
         } else if (choice instanceof RecipeChoice.MaterialChoice material) {
-            for (Material type : material.getChoices()) {
-                if (type != null && type.isItem() && !type.isAir()) {
+            for (Material type : inOrder(material.getChoices())) {
+                if (type.isItem() && !type.isAir()) {
                     out.add(new ItemStack(type));
                 }
             }
@@ -426,6 +427,15 @@ final class JeiDisplays {
         // Anything else (an empty choice, a kind of choice a later Paper adds) lists nothing,
         // and a recipe with nothing to show in any slot is left out.
         return out;
+    }
+
+    /**
+     * The materials in an order of their own. A choice made from a tag ("any wool") lists them in
+     * whatever order a set gives them, another one each time the server starts; the client took
+     * that for changed recipes and restarted JEI on the first join after every server start.
+     */
+    static List<Material> inOrder(Collection<Material> choices) {
+        return choices.stream().filter(Objects::nonNull).sorted().toList();
     }
 
     /** Dress the recipes for this player and pack them into parts. */

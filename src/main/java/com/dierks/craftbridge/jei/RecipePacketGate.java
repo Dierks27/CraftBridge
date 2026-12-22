@@ -1,5 +1,6 @@
 package com.dierks.craftbridge.jei;
 
+import io.papermc.paper.connection.PlayerConfigurationConnection;
 import org.bukkit.entity.Player;
 
 /**
@@ -19,6 +20,8 @@ import org.bukkit.entity.Player;
  * Recipe book and tag packets are never touched, and players who are not watched (vanilla
  * clients, Bedrock players) get every packet as before.
  *
+ * <p>It also puts the recipe sync in front of the recipe packet of a join ({@link #leadJoin}).
+ *
  * <p>The implementation touches server internals and Netty and is loaded by name, so a Paper
  * build it does not fit costs only this: the plugin then runs without it.
  */
@@ -31,6 +34,25 @@ public interface RecipePacketGate {
      * @return false when the connection could not be watched; nothing is held then
      */
     boolean watch(Player player, boolean hold);
+
+    /**
+     * This connection is about to enter the world: send it this payload directly ahead of the
+     * first recipe packet the server sends it. That packet is part of the join, goes out before
+     * any plugin is told of the player, and is the one a client's JEI starts on; with the sync
+     * in front of it JEI starts with the server's recipes, instead of with the client's own and a
+     * message that the server provides none.
+     *
+     * <p>Nothing is held back or put off, and the player is not watched before {@link #watch}.
+     *
+     * @return false when it could not be arranged; the join is then as it would be without
+     */
+    boolean leadJoin(PlayerConfigurationConnection connection, String channel, byte[] payload);
+
+    /**
+     * Whether {@link #leadJoin} got this very payload to this player and no recipe packet has
+     * followed without a sync, so that they need no other. True at most once for a connection.
+     */
+    boolean joinedWith(Player player, byte[] payload);
 
     /** Whether this player's connection is being watched. */
     boolean watching(Player player);

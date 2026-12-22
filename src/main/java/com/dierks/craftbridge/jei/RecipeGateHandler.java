@@ -42,6 +42,11 @@ public final class RecipeGateHandler extends ChannelOutboundHandlerAdapter {
         return ledger;
     }
 
+    /** Whether this handler reports to that gate, and not to one of an earlier load of the plugin. */
+    public boolean reportsTo(AtomicBoolean gatesSeen) {
+        return seen == gatesSeen;
+    }
+
     /**
      * Wait until the network thread of each of these connections has dealt with everything the
      * calling thread has sent it so far.
@@ -86,7 +91,7 @@ public final class RecipeGateHandler extends ChannelOutboundHandlerAdapter {
 
     @Override
     public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) throws Exception {
-        if (recipePacket.isInstance(msg) && held(msg)) {
+        if (recipePacket.isInstance(msg) && !sentAhead(ctx) && held(msg)) {
             // Not sent. Whoever waits on this write is told it is done; a void promise ignores that.
             promise.trySuccess();
             return;
@@ -94,10 +99,33 @@ public final class RecipeGateHandler extends ChannelOutboundHandlerAdapter {
         super.write(ctx, msg, promise);
     }
 
+    /**
+     * The first recipe packet of a connection that joined with a sync ready ({@link
+     * GateLedger#forJoin}): send the sync now, directly ahead of it. Whatever goes wrong with the
+     * sync, the recipe packet itself is sent; the client is then synced once it has registered
+     * the channel, as one that joined without.
+     */
+    private boolean sentAhead(ChannelHandlerContext ctx) {
+        Object lead = ledger.takeLead();
+        if (lead == null) {
+            return false;
+        }
+        try {
+            ctx.write(lead).addListener(written -> {
+                if (!written.isSuccess()) {
+                    ledger.leadLost();
+                }
+            });
+        } catch (RuntimeException | Error ex) {
+            ledger.leadLost();
+        }
+        return true;
+    }
+
     private boolean held(Object packet) {
         try {
             GateLedger.Verdict verdict = ledger.passes(packet);
-            if (verdict != GateLedger.Verdict.OWN) {
+            if (verdict == GateLedger.Verdict.SEEN || verdict == GateLedger.Verdict.HELD) {
                 seen.set(true);
             }
             return verdict == GateLedger.Verdict.HELD;
