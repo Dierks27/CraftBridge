@@ -388,6 +388,10 @@ client:
   recipes. The line is not in the bundled config.yml. If the handler does not fit a future
   Paper build the console says so once at startup and the plugin runs the same way.
 
+  A client with the mod that does not take the recipe sync (another mod loader) is not held
+  either: it gets the server's recipe packets as they come, and when CraftBridge's own
+  recipes change it is sent its catalog ahead of the packet, as before 0.20.2.
+
   The best cure is still for a plugin not to re-register recipes that did not change
   (Paper 26.3 also has `Bukkit.addRecipes(...)` and `removeRecipes(...)`, which re-send
   once for a whole list).
