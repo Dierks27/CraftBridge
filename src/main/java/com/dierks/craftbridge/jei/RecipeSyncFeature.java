@@ -1,7 +1,6 @@
 package com.dierks.craftbridge.jei;
 
 import com.dierks.craftbridge.CraftBridgePlugin;
-import com.dierks.craftbridge.recipes.RecipeFeature;
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
@@ -39,9 +38,21 @@ import java.util.UUID;
  *   <li>repeat for everyone whenever the server's recipe set changes, so JEI updates live —
  *       no rejoin, no {@code /jeiproxy handshake}. "Changes" is not only CraftBridge's own
  *       recipes: other plugins register theirs in their own {@code onEnable}, which can be
- *       after ours, so the snapshot is also rebuilt when the server finishes loading, and
- *       whenever the live recipe count stops matching the snapshot's.</li>
+ *       after ours, and re-register them whenever they reload. So the snapshot is also rebuilt
+ *       when the server finishes loading, and the recipe set is looked at every tick
+ *       ({@link RecipeSyncEncoder#changeToken()}).</li>
  * </ol>
+ *
+ * <p><b>One send per burst.</b> A reload changes a hundred recipes in one tick. Nothing here
+ * sends on a change: it asks {@link ClientRefresh}, which waits until the changes stop and then
+ * has every client sent the current set once ({@link #flush}). The same happens when the server
+ * sends a JEI client a recipe packet on its own ({@link RecipePacketGate}): JEI 26.3 drops its
+ * synced recipes on a recipe packet that no sync came before, so every such packet has to be
+ * followed by a sync and one more packet, or the client is left with the recipes bundled in its
+ * own jar. With {@code jei.recipe-sync.coalesce-recipe-packets} (on unless config.yml says
+ * otherwise) the server's own packets are held back for JEI clients instead, so a client's JEI
+ * restarts once per burst rather than once per recipe.
+ *
  * The payload must fit vanilla's 1 MiB custom-payload limit (Fabric's packet splitter is
  * Fabric-only); recipe types are dropped from the end of {@code jei.recipe-sync.types}
  * until it does.
@@ -52,9 +63,7 @@ public final class RecipeSyncFeature implements CraftBridgePlugin.Feature, Liste
     /** Vanilla ClientboundCustomPayloadPacket.MAX_PAYLOAD_SIZE (and Bukkit's Messenger limit). */
     private static final int MAX_PAYLOAD = 1048576;
 
-    /** At most one re-encode + push per second, however many recipes change at once. */
-    private static final long RESYNC_DEBOUNCE_TICKS = 20L;
-    /** How often to notice that some other plugin changed the recipe set behind our back. */
+    /** A second look at the recipe set, in case the every-tick one is blind on some server build. */
     private static final long POLL_TICKS = 600L;
 
     private final CraftBridgePlugin plugin;
@@ -62,9 +71,14 @@ public final class RecipeSyncFeature implements CraftBridgePlugin.Feature, Liste
     private byte[] cachedPayload;
     private int cachedCount;
     private Map<String, Integer> cachedNamespaces = Map.of();
-    private int snapshotRecipeCount = -1;
+    /** The recipe set the payload was encoded from. */
+    private SnapshotStamp snapshot = SnapshotStamp.NONE;
+    /** The recipe set as the every-tick look last saw it. */
+    private Object lastToken;
     private final Set<UUID> synced = new HashSet<>();
-    private boolean resyncScheduled;
+    /** Null when it could not be loaded on this server: recipe packets then go out as the server sends them. */
+    private RecipePacketGate gate;
+    private boolean holdPackets;
     private int pollTask = -1;
 
     public RecipeSyncFeature(CraftBridgePlugin plugin) {
@@ -88,20 +102,53 @@ public final class RecipeSyncFeature implements CraftBridgePlugin.Feature, Liste
             encoder = null;
             return;
         }
+        gate = plugin.recipeGate();
+        holdPackets = plugin.config().jeiCoalesceRecipePackets();
+        lastToken = token();
         plugin.getServer().getMessenger().registerOutgoingPluginChannel(plugin, CHANNEL);
         plugin.getServer().getPluginManager().registerEvents(this, plugin);
-        RecipeFeature recipes = plugin.feature(RecipeFeature.class);
-        if (recipes != null) {
-            recipes.registry().onChange(this::scheduleResyncAll);
-        }
+        plugin.clientRefresh().watcher(this::watch);
+        plugin.clientRefresh().recipes(this::flush);
         plugin.getLogger().info("JEI recipe sync: " + describe() + " on " + CHANNEL
-                + "; JEI clients get server recipes live.");
+                + "; JEI clients get server recipes live" + (gate == null ? "."
+                : holdPackets ? ", one recipe packet per burst of changes."
+                : " (jei.recipe-sync.coalesce-recipe-packets is off: every recipe packet the server sends reaches them)."));
         warnAboutMissingPluginRecipes();
         pollTask = Bukkit.getScheduler().runTaskTimer(plugin, this::pollForChanges, POLL_TICKS, POLL_TICKS)
                 .getTaskId();
-        for (Player player : Bukkit.getOnlinePlayers()) {
-            syncIfListening(player);
+        // Players already online (a /craftbridge reload): not sent here but with everything else
+        // the reload changed, once. The reload has just removed and re-added CraftBridge's own
+        // recipes, so a send is on its way anyway, and two would restart their JEI twice.
+        // Their recipe packets are held already: the plugin started watching them before it
+        // enabled any feature (CraftBridgePlugin#watchOnlineJeiClients), and this send is what
+        // makes up for the packets held since.
+        if (!Bukkit.getOnlinePlayers().isEmpty()) {
+            plugin.clientRefresh().request(ClientRefresh.RECIPES);
         }
+    }
+
+    /**
+     * Watch the connection of every player who takes the recipe sync, before they have been sent
+     * one: the players who are online as the plugin is enabled. After the server's own
+     * {@code /reload} that is a new plugin with a gate that watches nobody (the old one let
+     * everyone go as it was disabled), and this plugin and those enabled after it go on to
+     * register their recipes in the same tick, one recipe packet each to every player. Watched
+     * only from the first sync, which comes after all of that, a JEI client got every one.
+     *
+     * <p>Must be followed by a request to {@link ClientRefresh}: {@link #flush} then sends each of
+     * them the sync and the one recipe packet that makes up for those held, and lets go of anyone
+     * it does not send to.
+     *
+     * @return how many are watched
+     */
+    public static int watchListening(RecipePacketGate gate, Iterable<? extends Player> online, boolean hold) {
+        int n = 0;
+        for (Player player : online) {
+            if (player.getListeningPluginChannels().contains(CHANNEL) && gate.watch(player, hold)) {
+                n++;
+            }
+        }
+        return n;
     }
 
     @Override
@@ -110,10 +157,16 @@ public final class RecipeSyncFeature implements CraftBridgePlugin.Feature, Liste
             Bukkit.getScheduler().cancelTask(pollTask);
             pollTask = -1;
         }
+        plugin.clientRefresh().watcher(null);
+        plugin.clientRefresh().recipes(null);
         HandlerList.unregisterAll(this);
         plugin.getServer().getMessenger().unregisterOutgoingPluginChannel(plugin, CHANNEL);
         synced.clear();
         cachedPayload = null;
+        // The gate stays where it is: it belongs to the plugin. A /craftbridge reload goes on to
+        // remove and re-add CraftBridge's own recipes, and those packets are held like any
+        // other until the rebuilt feature syncs everyone. The plugin releases it when no recipe
+        // sync comes back (CraftBridgePlugin#settleRecipeGate) and when it is disabled.
     }
 
     public boolean isActive() {
@@ -147,7 +200,11 @@ public final class RecipeSyncFeature implements CraftBridgePlugin.Feature, Liste
         refreshIfStale();
         plugin.getLogger().info("JEI recipe sync: server finished loading, snapshot is " + describe() + ".");
         warnAboutMissingPluginRecipes();
-        pushToEveryone();
+        // Players are online here only after a /reload, and then every plugin has just registered
+        // its recipes again: one send for all of that, when it is over.
+        if (!Bukkit.getOnlinePlayers().isEmpty()) {
+            plugin.clientRefresh().request(ClientRefresh.RECIPES);
+        }
     }
 
     @EventHandler
@@ -161,23 +218,68 @@ public final class RecipeSyncFeature implements CraftBridgePlugin.Feature, Liste
     @EventHandler
     public void onQuit(PlayerQuitEvent event) {
         synced.remove(event.getPlayer().getUniqueId());
+        if (gate != null) {
+            gate.forget(event.getPlayer());
+        }
     }
 
-    /** Re-encode and re-send to everyone, at most once a second however many edits land. */
-    public void scheduleResyncAll() {
-        if (!isActive() || resyncScheduled) {
+    /**
+     * Every tick: has the recipe set changed, or was a JEI client sent a recipe packet that was
+     * not ours? Either way the clients need the current sync again, once the burst is over.
+     * This costs two field reads; the work is done in {@link #flush}.
+     */
+    private void watch() {
+        if (encoder == null) {
             return;
         }
-        resyncScheduled = true;
-        Bukkit.getScheduler().runTaskLater(plugin, () -> {
-            resyncScheduled = false;
-            if (!encode("recipes changed")) {
-                return;
+        Object token = token();
+        boolean changed = token != lastToken;
+        lastToken = token;
+        if (gate != null && gate.takeSeen()) {
+            changed = true;
+        }
+        if (changed) {
+            plugin.clientRefresh().request(ClientRefresh.RECIPES);
+        }
+    }
+
+    /**
+     * The burst of changes is over ({@link ClientRefresh}): bring the payload up to date if the
+     * recipes changed, and send every JEI client the sync and one recipe packet. Sent even when
+     * nothing needed re-encoding, and even when re-encoding failed: this also runs because a
+     * client was sent a recipe packet with no sync before it, and a JEI 26.3 client has dropped
+     * its synced recipes on that packet.
+     */
+    private void flush() {
+        if (!isActive()) {
+            return;
+        }
+        if (Bukkit.getOnlinePlayers().isEmpty()) {
+            return; // nobody to tell; whoever joins next is sent the set as it is then
+        }
+        boolean reencoded = refreshIfStale();
+        int n = pushToEveryone();
+        // A watched player who was not sent the sync (their client stopped listening) is still
+        // owed the recipe packet that was held back.
+        if (gate != null) {
+            for (Player player : Bukkit.getOnlinePlayers()) {
+                if (!synced.contains(player.getUniqueId()) && gate.watching(player)) {
+                    gate.release(player);
+                }
             }
-            int n = pushToEveryone();
-            plugin.getLogger().info("JEI recipe sync: recipes changed, re-sent " + describe()
-                    + " to " + n + " JEI client(s).");
-        }, RESYNC_DEBOUNCE_TICKS);
+        }
+        if (n > 0 || reencoded) {
+            plugin.getLogger().info("JEI recipe sync: " + (reencoded ? "the recipes changed" : "the server re-sent its recipes")
+                    + "; sent " + describe() + " to " + n + " JEI client(s), once.");
+        }
+    }
+
+    private Object token() {
+        try {
+            return encoder.changeToken();
+        } catch (RuntimeException | LinkageError ex) {
+            return null;
+        }
     }
 
     /** Force a resend to everyone with the snapshot as it stands. Returns how many got it. */
@@ -215,20 +317,31 @@ public final class RecipeSyncFeature implements CraftBridgePlugin.Feature, Liste
         } catch (RuntimeException | LinkageError ex) {
             return false;
         }
-        if (cachedPayload != null && live == snapshotRecipeCount) {
+        if (cachedPayload != null && !snapshot.stale(live, token())) {
             return false;
         }
-        return encode("recipe set changed (" + snapshotRecipeCount + " -> " + live + " on the server)");
+        return encode(snapshot.count() == live
+                ? "recipe set changed (rebuilt on the server, " + live + " as before)"
+                : "recipe set changed (" + snapshot.count() + " -> " + live + " on the server)");
     }
 
     private void pollForChanges() {
         if (!isActive() || Bukkit.getOnlinePlayers().isEmpty()) {
             return;
         }
-        if (refreshIfStale()) {
-            int n = pushToEveryone();
-            plugin.getLogger().info("JEI recipe sync: recipe set changed elsewhere, re-sent "
-                    + describe() + " to " + n + " JEI client(s).");
+        // Not sent from here: asked for like every other change, so that this and the every-tick
+        // look noticing the same change make one send between them.
+        if (cachedPayload == null || stale()) {
+            plugin.clientRefresh().request(ClientRefresh.RECIPES);
+        }
+    }
+
+    /** Whether the server's recipes are no longer the ones the payload was encoded from. */
+    private boolean stale() {
+        try {
+            return snapshot.stale(encoder.liveRecipeCount(), token());
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
         }
     }
 
@@ -350,9 +463,12 @@ public final class RecipeSyncFeature implements CraftBridgePlugin.Feature, Liste
                 || !player.getListeningPluginChannels().contains(CHANNEL)) {
             return false;
         }
+        // The sync first, then the one recipe packet that makes JEI start again and use it. With
+        // the gate that packet is announced, so it passes while the server's own are held back.
+        boolean watched = gate != null && gate.watch(player, holdPackets);
         player.sendPluginMessage(plugin, CHANNEL, cachedPayload);
         try {
-            encoder.resendRecipes(player);
+            encoder.resendRecipes(player, watched ? packet -> gate.allow(player, packet) : null);
         } catch (RuntimeException ex) {
             plugin.getLogger().warning("JEI recipe sync: could not re-send vanilla recipes to " + player.getName() + " (" + ex + ")");
         }
@@ -403,9 +519,9 @@ public final class RecipeSyncFeature implements CraftBridgePlugin.Feature, Liste
                 cachedCount = encoded.recipeCount();
                 cachedNamespaces = encoded.byNamespace() == null ? Map.of() : encoded.byNamespace();
                 try {
-                    snapshotRecipeCount = encoder.liveRecipeCount();
+                    snapshot = new SnapshotStamp(encoder.liveRecipeCount(), token());
                 } catch (RuntimeException | LinkageError ex) {
-                    snapshotRecipeCount = -1;
+                    snapshot = SnapshotStamp.NONE;
                 }
                 return;
             }

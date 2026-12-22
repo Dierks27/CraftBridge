@@ -95,7 +95,8 @@ public interface CraftBridgeJei {
     /**
      * Send the list and the recipes again to every player with the mod. Call it when what you
      * registered changes while the server runs (registrations made in {@code onEnable} need no
-     * call). Requests close together are combined into one send on the next tick.
+     * call). Requests close together are combined into one send, about half a second after the
+     * last of them, together with the recipe sync if recipes changed in the same moment.
      */
     void requestRefresh();
 }

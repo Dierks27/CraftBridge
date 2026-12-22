@@ -338,6 +338,10 @@ synchronisation (`fabric-recipe-api-v1`), so CraftBridge speaks that protocol:
   the recipe book) to that player: JEI (re)starts on that packet, and by the time a Paper
   plugin can act the join-time one has already gone out. Expect JEI to start twice on
   join — once with the fallback set, once with the synced set.
+* **A sync before every recipe packet.** JEI 26.3 throws its synced recipes away on a recipe
+  packet that no sync came before, and falls back to the client's own JSONs ("This Paper
+  server does not provide recipes to JEI"). So a recipe packet the server sends a JEI client
+  by itself is always followed by the sync and one more recipe packet (since 0.20.2).
 * Fabric's configuration-phase "supported serializers" request cannot be answered from
   the Bukkit API (there is no configuration-phase channel API), and is not needed: the
   client only uses it to *limit* what the server sends.
@@ -352,14 +356,54 @@ later in the alphabet. So the snapshot is rebuilt:
 
 * when the server finishes loading (`ServerLoadEvent` — every plugin has enabled by then,
   and this also covers `/reload`), and pushed to everyone;
-* whenever CraftBridge's own recipes change (add, edit, enable/disable, delete,
-  `/recipe reload`), debounced to at most one re-encode and push per second so a burst of
-  edits does not re-encode the whole set repeatedly. `Bukkit.updateRecipes()` still runs
+* whenever the server's recipe set changes, whoever changed it: CraftBridge's own recipes
+  (add, edit, enable/disable, delete, `/recipe reload`), another plugin's `Bukkit.addRecipe`
+  or `removeRecipe`, a datapack reload. CraftBridge looks every tick at an object the server
+  replaces on each change, so a plugin that reloads (every recipe removed and added back,
+  the count the same as before) is noticed too. `Bukkit.updateRecipes()` still runs
   immediately for the vanilla recipe book; the JEI payload follows;
-* on join and on the channel announcement, if the live recipe count no longer matches the
-  snapshot's — so a joining player never gets a stale blob;
-* every 30 seconds while anyone is online, by the same cheap count check, which catches
-  recipes another plugin added or removed at any time without telling us.
+* on join and on the channel announcement, if the recipe set is no longer the one the
+  snapshot was taken from — so a joining player never gets a stale blob;
+* every 30 seconds while anyone is online, by the same check, as a second look.
+
+**One send per burst (0.20.2).** Paper re-sends the recipe packet to every player for each
+single `Bukkit.addRecipe` and `Bukkit.removeRecipe`, and JEI restarts from nothing on each
+one. A plugin reloading a hundred recipes one at a time restarted a client's JEI 192 times
+and froze the game for most of a minute. Two things now stand between a reload and a JEI
+client:
+
+* Nothing is sent on a change any more. Every change (the ones above, and another plugin's
+  `CraftBridgeJei.requestRefresh()`) only marks "clients are out of date". Once nothing has
+  changed for half a second (five seconds at the latest, if the changes never stop), each
+  client is sent, once and in this order: its item catalog and exact recipes (players with
+  the mod), the recipe sync, one recipe packet.
+* For clients that take the recipe sync, the recipe packets the server sends by itself are
+  held back, so the client sees one recipe packet per burst and JEI restarts once. Recipe
+  book and tag packets are not touched, and neither is any packet to a vanilla or Bedrock
+  client. This is a small handler in the player's network pipeline; it only ever holds that
+  one packet type and is taken out when the plugin is disabled. If it misbehaves on your
+  server, add `coalesce-recipe-packets: false` under `jei: recipe-sync:` in config.yml and
+  run `/craftbridge reload`: every recipe packet then reaches the client again (and JEI
+  restarts on each), but the sync is still sent once at the end, so JEI ends with the right
+  recipes. The line is not in the bundled config.yml. If the handler does not fit a future
+  Paper build the console says so once at startup and the plugin runs the same way.
+
+  The server's own `/reload` disables and enables every plugin, CraftBridge included. It
+  holds until it is disabled (it first lets each connection catch up with the packets already
+  sent, then makes up for what it held with one recipe packet) and again from the moment it is
+  enabled, for the clients that are online, before it registers a recipe of its own. So the
+  plugins after CraftBridge in the load order, which are disabled before it and enabled after
+  it, are covered both ways. What the server sends in between (its datapack reload, and the
+  plugins before CraftBridge in the load order) reaches the client as it comes, a JEI restart
+  each; either way the reload ends with the sync and one recipe packet.
+
+  A client with the mod that does not take the recipe sync (another mod loader) is not held
+  either: it gets the server's recipe packets as they come, and when CraftBridge's own
+  recipes change it is sent its catalog ahead of the packet, as before 0.20.2.
+
+  The best cure is still for a plugin not to re-register recipes that did not change
+  (Paper 26.3 also has `Bukkit.addRecipes(...)` and `removeRecipes(...)`, which re-send
+  once for a whole list).
 
 **Checking it worked.** The boot line now breaks the payload down by namespace, e.g.
 `JEI recipe sync: 1616 recipe(s), 212 KiB [minecraft=1599, craftbridge=4, homecraftmgmt=13]`
@@ -757,6 +801,21 @@ least one custom item has art. Players are offered it as they connect, before th
 world (`resource-pack.prompt` is the text on the download screen; `required` is `true` by default
 since 0.19.0, `false` lets players decline), and players online during a `/craftbridge reload` or
 `/craftbridge pack rebuild` are offered the new one.
+
+What happens at the prompt (since 0.20.2):
+
+| The player's game | `required: true` | `required: false` |
+|---|---|---|
+| has not answered yet | the join waits, for as long as the connection is open | after a minute the player is let in, and the prompt comes up again in the world |
+| accepted and is downloading | the join waits until it has loaded or failed | the join waits while the download makes progress (two minutes at most without any), then lets the player in; the pack shows when it has loaded |
+| loaded it | in, with the pack | in, with the pack |
+| declined | disconnected ("This server requires a custom resource pack"); a vanilla client leaves by itself | in, without the pack, not asked again |
+| could not download or load it | in, without the pack; told once in chat; the console names the address | the same |
+
+A failed download never keeps a player out, required or not: otherwise nobody could join while
+the pack's address is down. Nobody plays unasked: a player who reaches the world without having
+answered (or after a reload changed the pack while they were joining) gets the prompt there.
+Bedrock players are never offered the Java pack.
 Choose one:
 
 * **Your own website (`resource-pack.url`, the usual choice).** Upload
@@ -995,7 +1054,7 @@ if (jei != null) {                                    // CraftBridge missing or 
 | `registerIdentity(plugin, Collection<NamespacedKey> keys)` | the persistent-data keys that say which of your items a stack is (the key holding `"pizza"`). A stack carrying one is then the same item to JEI whatever else differs: the pack's model, an anvil rename, damage, other data on the stack |
 | `registerItems(plugin, Function<Player, Collection<ItemStack>> items)` | items for JEI's list, among them those no recipe makes. Asked on the server thread for each player the list is sent to; return the items as that player sees them (with your pack's model if their pack loaded). The same look is used wherever the item appears in a recipe sent to that player |
 | `describeRecipe(plugin, NamespacedKey recipe, List<Collection<ItemStack>> slots)` | what a registered recipe's slots really take, for a recipe registered with plain materials because the plugin checks the items itself. Shapeless: one entry per ingredient, in the order added; shaped: one per cell of the shape, row by row; cooking: exactly one. An empty entry leaves that slot as registered. At most 9 slots of 64 stacks |
-| `requestRefresh()` | send every player with the mod their list and recipes again (combined into one send on the next tick); only for changes while the server runs |
+| `requestRefresh()` | send every player with the mod their list and recipes again (combined into one send with everything else that changes within half a second); only for changes while the server runs |
 
 * The interface is `com.dierks.craftbridge.api.CraftBridgeJei`, published in Bukkit's
   `ServicesManager` beside `CraftBridgePack`. It only grows: new methods come with defaults, so
@@ -1072,5 +1131,10 @@ never left uncraftable. `config.ShapeSpec` does that validation and is unit test
   `PlayerInteractEvent` any protection plugin can cancel.
 * Pure logic (`sort.SortAlgorithm`, `sort.SortCategoryRules`, `recipes.RecipeShape`) has
   no Bukkit dependency and is covered by JUnit tests; `./gradlew test` runs them.
-* `recipes.RecipeRegistry#onChange` is the hook a recipe-sync feature uses to learn that
-  the registered set changed.
+* `jei.ClientRefresh` (owned by the plugin) is where every "clients need the recipes or the
+  item catalog again" goes: `RecipeRegistry#notifyClients`, `CraftBridgeJei.requestRefresh()`
+  and the recipe sync's own every-tick look at the server's recipe set all call
+  `request(...)`, and the link feature and the recipe sync are called back once per burst,
+  catalog first. `jei.ChangeCoalescer` is the timing, with the tick passed in.
+  `recipes.RecipeRegistry#onChange` is still there for anything else that wants to hear
+  that the registered set changed.

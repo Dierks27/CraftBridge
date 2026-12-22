@@ -44,6 +44,8 @@ import java.util.Set;
  *       reads and writes.</li>
  *   <li>{@code new ClientboundUpdateRecipesPacket(getSynchronizedItemProperties(), getSynchronizedStonecutterRecipes())}
  *       + {@code ServerRecipeBook#sendInitialRecipeBook} — what Paper's {@code PlayerList#reloadRecipes} does.</li>
+ *   <li>{@code RecipeManager#getSynchronizedStonecutterRecipes()} as the "the recipe set changed"
+ *       marker, see {@link #changeToken()}.</li>
  * </ul>
  * If a 26.x build renames any of these, this class fails to load and the feature logs
  * one WARN and disables itself; nothing else in the plugin is affected.
@@ -164,12 +166,27 @@ public final class PaperRecipeSyncEncoder implements RecipeSyncEncoder {
         return MinecraftServer.getServer().getRecipeManager().recipes.values().size();
     }
 
+    /**
+     * The stonecutter list the server sends its clients. {@code RecipeManager#finalizeRecipeLoading}
+     * builds a new one ({@code new SelectableRecipe.SingleInputSet<>(...)}) after every change:
+     * {@code addRecipe}, {@code removeRecipe}, {@code clearRecipes} and a datapack reload all end
+     * there. Read in Paper 26.2 build 107 (source) and 26.3 build 277 (bytecode).
+     */
     @Override
-    public void resendRecipes(Player player) {
+    public Object changeToken() {
+        return MinecraftServer.getServer().getRecipeManager().getSynchronizedStonecutterRecipes();
+    }
+
+    @Override
+    public void resendRecipes(Player player, java.util.function.Consumer<Object> beforeSend) {
         ServerPlayer handle = ((CraftPlayer) player).getHandle();
         RecipeManager recipeManager = MinecraftServer.getServer().getRecipeManager();
-        handle.connection.send(new ClientboundUpdateRecipesPacket(
-                recipeManager.getSynchronizedItemProperties(), recipeManager.getSynchronizedStonecutterRecipes()));
+        ClientboundUpdateRecipesPacket packet = new ClientboundUpdateRecipesPacket(
+                recipeManager.getSynchronizedItemProperties(), recipeManager.getSynchronizedStonecutterRecipes());
+        if (beforeSend != null) {
+            beforeSend.accept(packet);
+        }
+        handle.connection.send(packet);
         handle.getRecipeBook().sendInitialRecipeBook(handle);
     }
 }

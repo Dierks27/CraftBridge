@@ -8,6 +8,8 @@ import com.dierks.craftbridge.util.Text;
 import com.dierks.craftbridge.workbench.BlockKind;
 import com.dierks.craftbridge.workbench.DisplayManager;
 import com.dierks.craftbridge.workbench.WorkbenchFeature;
+import com.destroystokyo.paper.event.player.PlayerConnectionCloseEvent;
+import io.papermc.paper.connection.PlayerConfigurationConnection;
 import io.papermc.paper.event.connection.configuration.AsyncPlayerConnectionConfigureEvent;
 import net.kyori.adventure.resource.ResourcePackCallback;
 import net.kyori.adventure.resource.ResourcePackInfo;
@@ -70,11 +72,14 @@ import java.util.logging.Level;
  * shown half-right. With neither, nothing is sent and every model display stays hidden.
  *
  * <p>The pack is offered while the player is still configuring (before they enter the world),
- * so the model is there on the first frame; a player whose answer comes later, or who joined
- * before a reload, is handled in game. A model display is shown to a player once their client
- * reports the pack loaded ({@link #seesModels(Player)}), and hidden again if it is declined,
- * fails or is removed. Bedrock players never load a Java pack; they see model displays only
- * with {@code bedrock.show-displays: true}.
+ * so the model is there on the first frame, and the join waits for the answer: with
+ * {@code resource-pack.required} for as long as it takes, otherwise for a minute, after which
+ * the player is let in and asked again in the world. {@link PackOffers} holds those rules. A
+ * player whose answer comes later, or who joined before a reload, is handled in game. A model
+ * display is shown to a player once their client reports the pack loaded
+ * ({@link #seesModels(Player)}), and hidden again if it is declined, fails or is removed.
+ * Bedrock players never load a Java pack; they see model displays only with
+ * {@code bedrock.show-displays: true}.
  */
 public final class ResourcePackFeature implements CraftBridgePlugin.Feature, Listener {
 
@@ -82,8 +87,15 @@ public final class ResourcePackFeature implements CraftBridgePlugin.Feature, Lis
     public static final UUID PACK_ID = PackFiles.JAVA_PACK_ID;
     public static final String ZIP_NAME = "craftbridge-java.zip";
 
-    /** How long a joining player may take to answer the download prompt before they are let in anyway. */
-    private static final long CONFIGURE_WAIT_SECONDS = 60;
+    /** How often a waiting join looks at its connection and at the pack being sent. */
+    private static final long WAIT_STEP_MS = 250;
+    /**
+     * How long after a join the prompt is put up again for a player who never answered the first:
+     * their client is still on its loading screen for the first moments.
+     */
+    private static final long OFFER_AGAIN_TICKS = 20L;
+    /** What a vanilla client shows when it leaves over a required pack; used for clients that do not leave by themselves. */
+    private static final String DECLINED_KEY = "multiplayer.requiredTexturePrompt.disconnect";
 
     /**
      * Players whose client reported this pack loaded, with the SHA-1 it loaded. Static so it
@@ -95,9 +107,39 @@ public final class ResourcePackFeature implements CraftBridgePlugin.Feature, Lis
     private record Delivery(URI uri, String sha1) {
     }
 
+    /** One connection's offer of the pack, from the join until the player leaves. */
+    private static final class Offer {
+        /** The pack that was offered. */
+        final Delivery to;
+        /** The joining connection; null for an offer first made in the world. */
+        final PlayerConfigurationConnection connection;
+        final long offeredAt = System.nanoTime();
+        volatile long answeredAt = offeredAt;
+        volatile PackOffers.State state = PackOffers.State.UNANSWERED;
+        /** Released when the client has said its last word, so the waiting join wakes at once. */
+        final CountDownLatch settled = new CountDownLatch(1);
+        /** The player was told that their client could not load the pack. */
+        volatile boolean toldFailed;
+        /** The connection was disconnected for declining a required pack. */
+        final java.util.concurrent.atomic.AtomicBoolean refused = new java.util.concurrent.atomic.AtomicBoolean();
+
+        Offer(Delivery to, PlayerConfigurationConnection connection) {
+            this.to = to;
+            this.connection = connection;
+        }
+
+        void answered(PackOffers.Answer answer) {
+            state = PackOffers.after(answer);
+            answeredAt = System.nanoTime();
+            if (answer.terminal()) {
+                settled.countDown();
+            }
+        }
+    }
+
     private final CraftBridgePlugin plugin;
-    /** Players offered the pack during configuration on this connection (the answer may arrive in game). */
-    private final Set<UUID> offeredWhileConfiguring = ConcurrentHashMap.newKeySet();
+    /** The offer made to each player on their current connection; read by joins waiting off the server thread. */
+    private final Map<UUID, Offer> offers = new ConcurrentHashMap<>();
     private volatile Delivery delivery;
     private volatile String sha1 = "";
     /** Custom item art in the last pack built. */
@@ -201,14 +243,16 @@ public final class ResourcePackFeature implements CraftBridgePlugin.Feature, Lis
         boolean othersNeedIt = result != null && result.sources().stream()
                 .anyMatch(s -> !s.id().equals(PackSources.OWN) && (s.files() > 0 || s.glyphs() > 0));
         Delivery previous = delivery;
-        delivery = null;
+        // Decided in a local and published once: joins waiting on the prompt compare the pack they
+        // offered with this field from another thread, and must not see it blank for a moment.
+        Delivery next = null;
         if (!blocksNeedIt && !itemsNeedIt && !othersNeedIt) {
             plugin.getLogger().info("Resource pack: not sent, " + (workbenchOn()
                     ? "both blocks use display.mode: head" : "the Linked Workbench is off")
                     + ", no custom item has art and no other source adds anything.");
         } else if (zip != null) {
-            delivery = chooseDelivery(config, zip);
-            if (delivery == null) {
+            next = chooseDelivery(config, zip);
+            if (next == null) {
                 String why = !config.resourcePackEnabled() ? "resource-pack.enabled is false"
                         : config.resourcePackUrl().isEmpty() && !config.resourcePackHostEnabled()
                         ? "no resource-pack.url and resource-pack.host is off" : "see the warning above";
@@ -228,6 +272,7 @@ public final class ResourcePackFeature implements CraftBridgePlugin.Feature, Lis
                         + String.join(", and ", so) + ".");
             }
         }
+        delivery = next;
         if (delivery == null && server != null) {
             server.stop();
             server = null;
@@ -267,8 +312,11 @@ public final class ResourcePackFeature implements CraftBridgePlugin.Feature, Lis
             server.stop();
             server = null;
         }
+        // Ends every join still waiting on the prompt; the pack is offered again in the world. It
+        // stays null: a reload builds a new feature (CraftBridgePlugin#enableFeatures) and this
+        // one is not enabled again, so a waiting join cannot miss it between two of its looks.
         delivery = null;
-        offeredWhileConfiguring.clear();
+        offers.clear();
     }
 
     // ---- building and serving ------------------------------------------------------------
@@ -600,50 +648,190 @@ public final class ResourcePackFeature implements CraftBridgePlugin.Feature, Lis
 
     /**
      * Offer the pack while the player is still configuring, and wait (off the main thread) for
-     * the answer so they enter the world with the model already loaded.
+     * the answer so they enter the world with the model already loaded. How long, and what a
+     * decline or a failure leads to, is {@link PackOffers#whileJoining}.
      */
     @EventHandler
     public void onConfigure(AsyncPlayerConnectionConfigureEvent event) {
         Delivery to = delivery;
-        UUID id = event.getConnection().getProfile().getId();
-        if (to == null || id == null || bedrock.isBedrock(id) || to.sha1().equals(LOADED.get(id))) {
+        PlayerConfigurationConnection connection = event.getConnection();
+        UUID id = connection.getProfile().getId();
+        if (id == null) {
             return;
         }
-        CountDownLatch answered = new CountDownLatch(1);
-        offeredWhileConfiguring.add(id);
-        event.getConnection().getAudience().sendResourcePacks(request(to, (packId, status, audience) -> {
-            if (status == ResourcePackStatus.SUCCESSFULLY_LOADED) {
-                LOADED.put(id, to.sha1());
-            } else if (!status.intermediate()) {
-                LOADED.remove(id);
-            }
-            if (!status.intermediate()) {
-                answered.countDown();
-            }
-        }));
+        // A new connection has no server pack, whatever the last one loaded. (A connection that
+        // loaded the pack and closed before it reached the world left its entry behind; that
+        // skipped the offer on the next join.)
+        LOADED.remove(id);
+        offers.remove(id);
+        if (to == null || bedrock.isBedrock(id)) {
+            return;
+        }
+        String name = connection.getProfile().getName();
+        Offer offer = new Offer(to, connection);
+        offers.put(id, offer);
+        connection.getAudience().sendResourcePacks(request(to,
+                (pack, status, audience) -> answeredWhileJoining(id, name, offer, status)));
+        boolean waited = false;
+        boolean woken = false;
         try {
-            if (!answered.await(CONFIGURE_WAIT_SECONDS, TimeUnit.SECONDS)) {
-                plugin.debug("No answer to the resource pack from " + event.getConnection().getProfile().getName()
-                        + " within " + CONFIGURE_WAIT_SECONDS + "s; letting them in, the answer is handled in game.");
+            while (true) {
+                long now = System.nanoTime();
+                PackOffers.Wait what = PackOffers.whileJoining(offer.state, plugin.config().resourcePackRequired(),
+                        connection.isConnected(), to.equals(delivery),
+                        TimeUnit.NANOSECONDS.toMillis(now - offer.offeredAt),
+                        TimeUnit.NANOSECONDS.toMillis(now - offer.answeredAt));
+                if (what == PackOffers.Wait.REFUSE) {
+                    refuse(offer, name); // already done when the answer came in; a second call does nothing
+                    break;
+                }
+                if (what == PackOffers.Wait.GO_ON) {
+                    break;
+                }
+                waited = true;
+                // Woken at once by the client's last word; otherwise look again in a moment.
+                if (offer.settled.await(WAIT_STEP_MS, TimeUnit.MILLISECONDS) && woken) {
+                    Thread.sleep(WAIT_STEP_MS); // woken before and still waiting: never spin
+                } else if (offer.settled.getCount() == 0) {
+                    woken = true;
+                }
             }
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
         }
+        if (!connection.isConnected()) {
+            // Only what this connection put there: a newer one of the same player keeps its own.
+            if (offers.remove(id, offer)) {
+                LOADED.remove(id, to.sha1());
+            }
+        } else if (waited && offer.state != PackOffers.State.LOADED) {
+            plugin.debug("Resource pack: " + name + " goes on into the world with the pack "
+                    + offer.state.name().toLowerCase(java.util.Locale.ROOT).replace('_', ' ') + ".");
+        }
+    }
+
+    /** The client's answer to the offer made at the join. Runs on the server thread. */
+    private void answeredWhileJoining(UUID id, String name, Offer offer, ResourcePackStatus status) {
+        PackOffers.Answer answer = PackOffers.Answer.of(status.name());
+        if (answer == null) {
+            return; // an answer this version does not know
+        }
+        // Always, whoever holds the player's place in the map by now: this is the answer of the
+        // connection the offer was made to, and that connection's join is waiting on nothing
+        // else. Dropping it because the offer is no longer the player's current one (a second
+        // connection of the same account makes it that) would leave the first at the join for
+        // ever with a required pack, whatever it answered.
+        offer.answered(answer);
+        // Who has the pack loaded is kept per player, so only their current connection says.
+        switch (PackOffers.loadedAfter(answer, offers.get(id) == offer)) {
+            case LOADED -> LOADED.put(id, offer.to.sha1());
+            case NOT_LOADED -> LOADED.remove(id);
+            case AS_IT_WAS -> {
+            }
+        }
+        if (answer.failed()) {
+            // No PlayerResourcePackStatusEvent is fired before the player is in the world, so
+            // without this line a failed download at the join was invisible in the console.
+            warnFailed(name, status.name(), offer.to);
+        }
+        if (PackOffers.refuses(answer, plugin.config().resourcePackRequired())) {
+            refuse(offer, name);
+        }
+    }
+
+    /** Disconnect a joining player who declined a required pack. Once, whoever asks first. */
+    private void refuse(Offer offer, String name) {
+        PlayerConfigurationConnection connection = offer.connection;
+        if (connection == null || !offer.refused.compareAndSet(false, true) || !connection.isConnected()) {
+            return; // a vanilla client leaves by itself as it declines
+        }
+        plugin.getLogger().info("Resource pack: " + name + " declined the pack and resource-pack.required is true;"
+                + " disconnecting them.");
+        connection.disconnect(Component.translatable(DECLINED_KEY));
+    }
+
+    private void warnFailed(String name, String status, Delivery to) {
+        plugin.getLogger().warning("Resource pack: " + name + "'s client reported " + status + " for "
+                + (to == null ? "the pack" : to.uri()) + ("FAILED_RELOAD".equals(status)
+                ? " (the client could not load it; check the console warnings from the last build)."
+                : " (can that address be reached from outside? resource-pack.host.port must be open/relayed).")
+                + " They play without the pack until they rejoin.");
+    }
+
+    /**
+     * A connection closed. One that never reached the world fires no quit event, so what was
+     * kept for it is dropped here, unless the player is online or joining on a newer connection.
+     */
+    @EventHandler
+    public void onConnectionClose(PlayerConnectionCloseEvent event) {
+        UUID id = event.getPlayerUniqueId();
+        Offer offer = offers.get(id);
+        if (offer != null && offer.connection != null && offer.connection.isConnected()) {
+            return;
+        }
+        if (Bukkit.getPlayer(id) != null) {
+            return;
+        }
+        if (offer != null) {
+            offers.remove(id, offer);
+        }
+        LOADED.remove(id);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onJoin(PlayerJoinEvent event) {
         Player player = event.getPlayer();
-        if (delivery == null && LOADED.containsKey(player.getUniqueId())) {
+        UUID id = player.getUniqueId();
+        if (delivery == null && LOADED.containsKey(id)) {
             // Accepted during configuration from an offer made before a reload that stopped sending it.
             takeBack(player);
             return;
         }
         if (seesModels(player)) {
             showTo(player);
-        } else if (!offeredWhileConfiguring.contains(player.getUniqueId())) {
-            offerInGame(player);
+            return;
         }
+        Delivery to = delivery;
+        Offer offer = offers.get(id);
+        PackOffers.InWorld what = PackOffers.onJoin(offer == null ? PackOffers.State.NONE : offer.state,
+                offer == null || offer.to.equals(to), plugin.config().resourcePackRequired(),
+                bedrock.isBedrock(id), to != null);
+        switch (what) {
+            case OFFER -> offerInGame(player);
+            case OFFER_AGAIN -> Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                // Their client dropped the prompt it never answered when it entered the world.
+                // Unless the answer came in after all, or a reload offered the pack since:
+                if (player.isOnline() && offers.get(id) == offer && offer.state == PackOffers.State.UNANSWERED) {
+                    plugin.debug("Resource pack: " + player.getName() + " did not answer the prompt while joining;"
+                            + " offering the pack again.");
+                    offerInGame(player);
+                }
+            }, OFFER_AGAIN_TICKS);
+            case TELL_FAILED -> tellFailed(player, offer);
+            case REFUSE -> Bukkit.getScheduler().runTask(plugin, () -> kickDeclined(player));
+            case NOTHING -> {
+            }
+        }
+    }
+
+    /** Once per connection: why the custom art is missing and what to do about it. */
+    private void tellFailed(Player player, Offer offer) {
+        if (offer.toldFailed) {
+            return;
+        }
+        offer.toldFailed = true;
+        player.sendMessage(Text.msg("<yellow>Your game could not load this server's resource pack, so custom blocks and"
+                + " items keep their plain look. Rejoin to try again."));
+    }
+
+    /** A player in the world declined a required pack: out, with the text a vanilla client shows for it. */
+    private void kickDeclined(Player player) {
+        if (!player.isOnline()) {
+            return; // a vanilla client leaves by itself as it declines
+        }
+        plugin.getLogger().info("Resource pack: " + player.getName() + " declined the pack and resource-pack.required"
+                + " is true; disconnecting them.");
+        player.kick(Component.translatable(DECLINED_KEY));
     }
 
     /** Tell a Java client to drop this pack (it answers DISCARDED, which lands in {@link #onPackStatus}). */
@@ -654,12 +842,19 @@ public final class ResourcePackFeature implements CraftBridgePlugin.Feature, Lis
         }
     }
 
-    /** Offer the pack to a player already in the world (joined before a reload, or not offered while configuring). */
+    /**
+     * Offer the pack to a player already in the world: one who joined before a reload, was not
+     * offered it while joining, or never answered that offer.
+     */
     private void offerInGame(Player player) {
         Delivery to = delivery;
         if (to == null || bedrock.isBedrock(player.getUniqueId()) || to.sha1().equals(LOADED.get(player.getUniqueId()))) {
             return;
         }
+        Offer before = offers.get(player.getUniqueId());
+        Offer offer = new Offer(to, null);
+        offer.toldFailed = before != null && before.toldFailed && to.equals(before.to);
+        offers.put(player.getUniqueId(), offer);
         player.sendResourcePacks(request(to, null));
     }
 
@@ -669,20 +864,28 @@ public final class ResourcePackFeature implements CraftBridgePlugin.Feature, Lis
             return;
         }
         Player player = event.getPlayer();
-        switch (event.getStatus()) {
-            case FAILED_DOWNLOAD, INVALID_URL, FAILED_RELOAD -> plugin.getLogger().warning("Resource pack: "
-                    + player.getName() + "'s client reported " + event.getStatus() + " for "
-                    + (delivery == null ? "the pack" : delivery.uri()) + (event.getStatus() == PlayerResourcePackStatusEvent.Status.FAILED_RELOAD
-                    ? " (the client could not load it; check the console warnings from the last build)."
-                    : " (can that address be reached from outside? resource-pack.host.port must be open/relayed)."));
-            default -> {
+        PackOffers.Answer answer = PackOffers.Answer.of(event.getStatus().name());
+        Offer offer = offers.get(player.getUniqueId());
+        if (answer != null && offer != null) {
+            offer.answered(answer);
+        }
+        if (answer != null && answer.failed()) {
+            warnFailed(player.getName(), answer.name(), delivery);
+            if (offer != null && delivery != null) {
+                tellFailed(player, offer);
             }
+        }
+        if (answer != null && delivery != null && PackOffers.refuses(answer, plugin.config().resourcePackRequired())) {
+            // After this handler, not inside it: other plugins are still being told about the answer.
+            Bukkit.getScheduler().runTask(plugin, () -> kickDeclined(player));
         }
         switch (event.getStatus()) {
             case SUCCESSFULLY_LOADED -> {
                 Delivery to = delivery;
                 if (to != null) {
-                    LOADED.put(player.getUniqueId(), to.sha1());
+                    // The pack this player was last offered, which after a rebuild a moment ago
+                    // may not be the newest: they then see the models once that one has loaded.
+                    LOADED.put(player.getUniqueId(), offer != null ? offer.to.sha1() : to.sha1());
                 } else {
                     takeBack(player); // an offer from before a reload that stopped sending the pack
                     return;
@@ -704,7 +907,7 @@ public final class ResourcePackFeature implements CraftBridgePlugin.Feature, Lis
     public void onQuit(PlayerQuitEvent event) {
         // A server's pack only lasts for the connection: the next join offers it again.
         LOADED.remove(event.getPlayer().getUniqueId());
-        offeredWhileConfiguring.remove(event.getPlayer().getUniqueId());
+        offers.remove(event.getPlayer().getUniqueId());
     }
 
     // ---- who sees model displays ---------------------------------------------------------
