@@ -330,14 +330,14 @@ synchronisation (`fabric-recipe-api-v1`), so CraftBridge speaks that protocol:
   encoder walks (`byKey`, which `values()` returns, *and* `byType`, which CraftBukkit's own
   `RecipeIterator` walks — iterating either sees plugin recipes, so switching iterators
   changes nothing).
-* Sent on join once the client has announced the channel (Fabric clients with the recipe
-  API always do; vanilla/Bedrock clients never do, so nothing is sent to them), and
-  re-sent to everyone whenever the server's recipe set changes — see *Keeping the snapshot
+* Sent on join directly ahead of the server's own recipe packet, to every client whose brand is
+  Fabric (since 0.20.3): JEI starts on that packet, so it starts once, with the server's recipes.
+  The packet itself is never held or put off for this. A client that was not reached this way is
+  sent the sync a moment after the join, once it has announced the channel, followed by the
+  recipe packet (and the recipe book) once more; JEI then starts twice. Vanilla and Bedrock
+  clients never announce the channel, so nothing is sent to them.
+* Re-sent to everyone whenever the server's recipe set changes: see *Keeping the snapshot
   fresh* below.
-* After the payload the server re-sends vanilla's `ClientboundUpdateRecipesPacket` (and
-  the recipe book) to that player: JEI (re)starts on that packet, and by the time a Paper
-  plugin can act the join-time one has already gone out. Expect JEI to start twice on
-  join — once with the fallback set, once with the synced set.
 * **A sync before every recipe packet.** JEI 26.3 throws its synced recipes away on a recipe
   packet that no sync came before, and falls back to the client's own JSONs ("This Paper
   server does not provide recipes to JEI"). So a recipe packet the server sends a JEI client

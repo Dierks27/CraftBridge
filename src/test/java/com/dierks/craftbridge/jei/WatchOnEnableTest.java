@@ -80,6 +80,17 @@ class WatchOnEnableTest {
         }
 
         @Override
+        public boolean leadJoin(io.papermc.paper.connection.PlayerConfigurationConnection connection, String channel,
+                                byte[] payload) {
+            throw new UnsupportedOperationException(); // nobody joins here
+        }
+
+        @Override
+        public boolean joinedWith(Player player, byte[] payload) {
+            return false;
+        }
+
+        @Override
         public boolean watching(Player player) {
             return watches.containsKey(player.getUniqueId());
         }

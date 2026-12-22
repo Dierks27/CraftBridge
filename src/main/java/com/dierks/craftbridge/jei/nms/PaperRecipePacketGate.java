@@ -6,14 +6,21 @@ import com.dierks.craftbridge.jei.RecipePacketGate;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelPipeline;
+import io.papermc.paper.connection.PaperCommonConnection;
+import io.papermc.paper.connection.PlayerConfigurationConnection;
 import net.minecraft.network.HandlerNames;
+import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket;
+import net.minecraft.network.protocol.common.custom.DiscardedPayload;
 import net.minecraft.network.protocol.game.ClientboundUpdateRecipesPacket;
+import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.network.ServerCommonPacketListenerImpl;
 import net.minecraft.world.item.crafting.RecipeManager;
 import org.bukkit.craftbukkit.entity.CraftPlayer;
 import org.bukkit.entity.Player;
 
+import java.lang.reflect.Field;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -33,6 +40,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * build 277 (bytecode). If a build renames one, the constructor fails, one WARN is logged and
  * the recipe sync runs without the gate.
  *
+ * <p>For {@link #leadJoin} also: {@code PaperCommonConnection#packetListener} (protected, so by
+ * reflection) and the custom payload packet around {@code DiscardedPayload}, which is what
+ * {@code CraftPlayer#sendPluginMessage} sends. {@code PlayerList#placeNewPlayer} sends the first
+ * recipe packet between the login packet and the {@code PlayerJoinEvent}. The handler is in the
+ * pipeline from configuration on: a change of protocol replaces only the encoder and decoder. If
+ * any of it is not there, joins go as they do without it and everything else still works.
+ *
  * <p>The handler itself is {@link RecipeGateHandler}, which knows nothing of the server; this class
  * finds the connection, puts the handler in and takes it out again.
  */
@@ -49,6 +63,7 @@ public final class PaperRecipePacketGate implements RecipePacketGate {
     /** Server thread only. */
     private final Map<UUID, Watch> watches = new HashMap<>();
     private final AtomicBoolean seen = new AtomicBoolean();
+    private final Field packetListener = packetListener();
 
     private record Watch(Player player, Channel channel, RecipeGateHandler handler) {
     }
@@ -84,9 +99,14 @@ public final class PaperRecipePacketGate implements RecipePacketGate {
                 stop(current); // an earlier connection of the same player
             }
             ChannelPipeline pipeline = channel.pipeline();
-            ChannelHandler stale = pipeline.get(NAME);
-            if (stale != null) {
-                pipeline.remove(stale); // left by an earlier load of this plugin
+            ChannelHandler there = pipeline.get(NAME);
+            if (there instanceof RecipeGateHandler joined && joined.reportsTo(seen)) {
+                joined.ledger().hold(hold); // put in as they joined: leadJoin
+                watches.put(player.getUniqueId(), new Watch(player, channel, joined));
+                return true;
+            }
+            if (there != null) {
+                pipeline.remove(there); // left by an earlier load of this plugin
             }
             RecipeGateHandler handler = new RecipeGateHandler(ClientboundUpdateRecipesPacket.class, new GateLedger(hold), seen);
             pipeline.addBefore(HandlerNames.PACKET_HANDLER, NAME, handler);
@@ -97,6 +117,53 @@ public final class PaperRecipePacketGate implements RecipePacketGate {
             // not a real connection. Unwatched means nothing is held for them.
             watches.remove(player.getUniqueId());
             return false;
+        }
+    }
+
+    @Override
+    public boolean leadJoin(PlayerConfigurationConnection connection, String channel, byte[] payload) {
+        if (packetListener == null) {
+            return false;
+        }
+        try {
+            Channel netty = ((ServerCommonPacketListenerImpl) packetListener.get(connection)).connection.channel;
+            ChannelPipeline pipeline = netty.pipeline();
+            ChannelHandler there = pipeline.get(NAME);
+            if (there != null) {
+                if (watches.values().stream().anyMatch(watch -> watch.handler() == there)) {
+                    return false; // sent back to configuration and still watched: leave that as it is
+                }
+                pipeline.remove(there);
+            }
+            GateLedger ledger = GateLedger.forJoin(
+                    new ClientboundCustomPayloadPacket(new DiscardedPayload(Identifier.parse(channel), payload)), payload);
+            pipeline.addBefore(HandlerNames.PACKET_HANDLER, NAME,
+                    new RecipeGateHandler(ClientboundUpdateRecipesPacket.class, ledger, seen));
+            return true;
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
+            return false; // the connection is closing, or is not what it was: the join goes on without
+        }
+    }
+
+    @Override
+    public boolean joinedWith(Player player, byte[] payload) {
+        try {
+            Channel channel = ((CraftPlayer) player).getHandle().connection.connection.channel;
+            return channel.pipeline().get(NAME) instanceof RecipeGateHandler handler && handler.reportsTo(seen)
+                    && handler.ledger().takeJoinedWith(payload);
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
+    /** Where a configuration connection keeps its packet listener; null when it is not there. */
+    private static Field packetListener() {
+        try {
+            Field field = PaperCommonConnection.class.getDeclaredField("packetListener");
+            field.setAccessible(true);
+            return field;
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
+            return null;
         }
     }
 

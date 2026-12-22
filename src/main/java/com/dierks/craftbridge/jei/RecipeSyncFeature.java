@@ -1,9 +1,12 @@
 package com.dierks.craftbridge.jei;
 
 import com.dierks.craftbridge.CraftBridgePlugin;
+import io.papermc.paper.connection.PlayerConfigurationConnection;
+import io.papermc.paper.event.connection.PlayerConnectionValidateLoginEvent;
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
 import org.bukkit.event.HandlerList;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerJoinEvent;
@@ -14,6 +17,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -31,10 +35,12 @@ import java.util.UUID;
  *   <li>register {@code fabric:recipe_sync} as an outgoing channel (Paper only delivers a
  *       plugin message to a client that announced the channel — Fabric clients with the
  *       recipe API do);</li>
- *   <li>on join (once the client's channel list is in) send the encoded recipe set, then
- *       re-send vanilla's {@code ClientboundUpdateRecipesPacket} to that player, because
- *       JEI (re)starts on that packet and by the time a Paper plugin can act the original
- *       one has already gone out;</li>
+ *   <li>on join, put the encoded recipe set directly in front of vanilla's
+ *       {@code ClientboundUpdateRecipesPacket} ({@link JoinListener}), as a Fabric server
+ *       does: JEI starts on that packet, and without the sync before it starts with the client's
+ *       own recipes and says in chat that the server provides none. For a client this did not
+ *       reach, send the set once its channel list is in and then the recipe packet again, which
+ *       makes JEI start a second time;</li>
  *   <li>repeat for everyone whenever the server's recipe set changes, so JEI updates live —
  *       no rejoin, no {@code /jeiproxy handshake}. "Changes" is not only CraftBridge's own
  *       recipes: other plugins register theirs in their own {@code onEnable}, which can be
@@ -79,6 +85,7 @@ public final class RecipeSyncFeature implements CraftBridgePlugin.Feature, Liste
     /** Null when it could not be loaded on this server: recipe packets then go out as the server sends them. */
     private RecipePacketGate gate;
     private boolean holdPackets;
+    private Listener joins;
     private int pollTask = -1;
 
     public RecipeSyncFeature(CraftBridgePlugin plugin) {
@@ -107,6 +114,7 @@ public final class RecipeSyncFeature implements CraftBridgePlugin.Feature, Liste
         lastToken = token();
         plugin.getServer().getMessenger().registerOutgoingPluginChannel(plugin, CHANNEL);
         plugin.getServer().getPluginManager().registerEvents(this, plugin);
+        joins = joinListener();
         plugin.clientRefresh().watcher(this::watch);
         plugin.clientRefresh().recipes(this::flush);
         plugin.getLogger().info("JEI recipe sync: " + describe() + " on " + CHANNEL
@@ -151,6 +159,19 @@ public final class RecipeSyncFeature implements CraftBridgePlugin.Feature, Liste
         return n;
     }
 
+    /** Null when it cannot be had on this Paper build: clients are then synced once they are in the world. */
+    private Listener joinListener() {
+        try {
+            Listener listener = new JoinListener();
+            plugin.getServer().getPluginManager().registerEvents(listener, plugin);
+            return listener;
+        } catch (RuntimeException | LinkageError ex) {
+            plugin.getLogger().warning("JEI recipe sync: cannot be sent as part of the join on this Paper build ("
+                    + ex + "); JEI starts twice on a join instead.");
+            return null;
+        }
+    }
+
     @Override
     public void disable() {
         if (pollTask != -1) {
@@ -160,6 +181,10 @@ public final class RecipeSyncFeature implements CraftBridgePlugin.Feature, Liste
         plugin.clientRefresh().watcher(null);
         plugin.clientRefresh().recipes(null);
         HandlerList.unregisterAll(this);
+        if (joins != null) {
+            HandlerList.unregisterAll(joins);
+            joins = null;
+        }
         plugin.getServer().getMessenger().unregisterOutgoingPluginChannel(plugin, CHANNEL);
         synced.clear();
         cachedPayload = null;
@@ -173,6 +198,39 @@ public final class RecipeSyncFeature implements CraftBridgePlugin.Feature, Liste
         return encoder != null && cachedPayload != null;
     }
 
+    /**
+     * Puts the sync into the join itself. A listener of its own: should a Paper build change the
+     * event it needs, the server refuses this one listener and the rest of the feature works on.
+     *
+     * <p>The event is the last thing said about a client that is through configuration. In the
+     * same call the server then puts its player into the world: the login packet, the recipe
+     * packet JEI starts on, and only after that the join event.
+     *
+     * <p>A client says which channels it takes only once it is in the world, too late for this.
+     * What it has said by now is its brand, and a Fabric client says so. One without the recipe
+     * API ignores a payload it does not know, as any client does. Everyone else is left alone, and
+     * whoever turns out to take the sync without having been sent it here gets it when they
+     * register the channel.
+     */
+    private final class JoinListener implements Listener {
+
+        @EventHandler(priority = EventPriority.MONITOR)
+        public void onEnteringWorld(PlayerConnectionValidateLoginEvent event) {
+            // The event also comes once before configuration, with another kind of connection.
+            if (gate != null && isActive() && event.isAllowed()
+                    && event.getConnection() instanceof PlayerConfigurationConnection connection
+                    && isFabric(connection.getClientBrandName())) {
+                refreshIfStale();
+                gate.leadJoin(connection, CHANNEL, cachedPayload);
+            }
+        }
+    }
+
+    /** Whether a client that calls itself this runs on Fabric. */
+    static boolean isFabric(String brand) {
+        return brand != null && brand.toLowerCase(Locale.ROOT).contains("fabric");
+    }
+
     @EventHandler
     public void onJoin(PlayerJoinEvent event) {
         // The client's minecraft:register usually arrives before the join event, but give
@@ -180,7 +238,7 @@ public final class RecipeSyncFeature implements CraftBridgePlugin.Feature, Liste
         // current recipe set, never whatever was encoded when the plugin started.
         Bukkit.getScheduler().runTask(plugin, () -> {
             refreshIfStale();
-            syncIfListening(event.getPlayer());
+            syncIfListening(event.getPlayer(), false);
         });
         // The client's minecraft:register can lag the join by a few ticks, more through a
         // proxy, so only complain once it has clearly not arrived.
@@ -211,7 +269,7 @@ public final class RecipeSyncFeature implements CraftBridgePlugin.Feature, Liste
     public void onRegisterChannel(PlayerRegisterChannelEvent event) {
         if (CHANNEL.equals(event.getChannel())) {
             refreshIfStale();
-            syncIfListening(event.getPlayer());
+            syncIfListening(event.getPlayer(), false);
         }
     }
 
@@ -287,7 +345,7 @@ public final class RecipeSyncFeature implements CraftBridgePlugin.Feature, Liste
         synced.clear();
         int n = 0;
         for (Player player : Bukkit.getOnlinePlayers()) {
-            if (syncIfListening(player)) {
+            if (syncIfListening(player, true)) {
                 n++;
             }
         }
@@ -458,10 +516,21 @@ public final class RecipeSyncFeature implements CraftBridgePlugin.Feature, Liste
         }
     }
 
-    private boolean syncIfListening(Player player) {
+    /**
+     * @param again send it even to a client that joined with exactly this sync
+     */
+    private boolean syncIfListening(Player player, boolean again) {
         if (!isActive() || !player.isOnline() || synced.contains(player.getUniqueId())
                 || !player.getListeningPluginChannels().contains(CHANNEL)) {
             return false;
+        }
+        if (gate != null && gate.joinedWith(player, cachedPayload) && !again) {
+            // Their JEI started with this set as they joined. A second send would only start it again.
+            gate.watch(player, holdPackets);
+            synced.add(player.getUniqueId());
+            plugin.getLogger().info("JEI recipe sync: " + player.getName() + " joined with it on " + CHANNEL
+                    + " (" + describe() + ")");
+            return true;
         }
         // The sync first, then the one recipe packet that makes JEI start again and use it. With
         // the gate that packet is announced, so it passes while the server's own are held back.
