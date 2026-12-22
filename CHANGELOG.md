@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.20.3
 
 No new commands or settings, and no change to the link protocol; no new version of the mod is
 needed for any of this.
