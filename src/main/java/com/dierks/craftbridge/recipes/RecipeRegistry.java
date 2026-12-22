@@ -293,6 +293,13 @@ public final class RecipeRegistry {
         if (Bukkit.getOnlinePlayers().isEmpty()) {
             return;
         }
+        // The recipe packet below reaches some clients with the mod at once (those whose recipe
+        // packets are not held back for the recipe sync), and their JEI restarts on it: they need
+        // the new catalog before it.
+        com.dierks.craftbridge.link.LinkFeature link = plugin.feature(com.dierks.craftbridge.link.LinkFeature.class);
+        if (link != null) {
+            link.catalogsAheadOfRecipePackets();
+        }
         try {
             Bukkit.updateRecipes();
         } catch (Throwable t) {

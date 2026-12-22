@@ -100,6 +100,12 @@ public final class PaperRecipePacketGate implements RecipePacketGate {
     }
 
     @Override
+    public boolean holding(Player player) {
+        Watch watch = watches.get(player.getUniqueId());
+        return watch != null && watch.handler().ledger().holding();
+    }
+
+    @Override
     public void allow(Player player, Object packet) {
         Watch watch = watches.get(player.getUniqueId());
         if (watch != null) {

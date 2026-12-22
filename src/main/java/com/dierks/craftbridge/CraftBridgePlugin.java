@@ -221,6 +221,15 @@ public final class CraftBridgePlugin extends JavaPlugin {
     }
 
     /**
+     * Whether the recipe packets the server sends this player by itself are being held back, to
+     * be made up for by one packet after the next recipe sync. False for everyone the gate does
+     * not watch: vanilla and Bedrock clients, and clients that do not take the recipe sync.
+     */
+    public boolean holdsRecipePackets(org.bukkit.entity.Player player) {
+        return recipeGate != null && recipeGate.holding(player);
+    }
+
+    /**
      * The gate that holds back the server's own recipe packets for JEI clients, or null when its
      * server-internals class does not load on this Paper build (logged once; the recipe sync then
      * works as before, without it).

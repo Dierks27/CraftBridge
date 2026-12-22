@@ -28,6 +28,9 @@ uses `CraftBridgePack` or `CraftBridgeJei`.
   for half a second (five at most, if they never stop). Each client is then sent, once and in
   this order: the item catalog and exact recipes (players with the mod), the recipe sync, one
   recipe packet. A `/craftbridge reload` used to send the catalog and the sync twice.
+* A client with the mod that does not take the recipe sync (another mod loader, or
+  `features.jei-recipe-sync: false`) gets every recipe packet as before, and is still sent
+  its catalog ahead of the packet when CraftBridge's own recipes change.
 * **A required pack is waited for.** The join waited one minute for an answer to the pack
   prompt and then let the player in whatever had happened; a client drops an unanswered
   prompt when it enters the world, and nobody asked again, so the player had no pack and no

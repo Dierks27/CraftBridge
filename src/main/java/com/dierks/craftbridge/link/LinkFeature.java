@@ -77,6 +77,17 @@ public final class LinkFeature implements CraftBridgePlugin.Feature, PluginMessa
 
     private final CraftBridgePlugin plugin;
     private final Map<UUID, Linked> linked = new HashMap<>();
+    /**
+     * What a client was sent ahead of recipe packets ({@link #catalogsAheadOfRecipePackets}); the
+     * send that ends the same burst of changes skips an identical one.
+     */
+    private final Map<UUID, List<byte[]>> sentAhead = new HashMap<>();
+
+    /** Why a catalog is being sent, which decides whether an identical one may be skipped. */
+    private enum Timing { NOW, AHEAD_OF_RECIPE_PACKETS, END_OF_BURST }
+
+    private record Outgoing(String channel, byte[] payload) {
+    }
     /** Per-player message budgets; kept for players who have not (yet) said hello too. */
     private final Map<UUID, InboundGuard> guards = new HashMap<>();
     /**
@@ -201,7 +212,27 @@ public final class LinkFeature implements CraftBridgePlugin.Feature, PluginMessa
         for (UUID id : List.copyOf(linked.keySet())) {
             Player player = plugin.getServer().getPlayer(id);
             if (player != null && player.isOnline()) {
-                sendCatalog(player);
+                sendCatalog(player, Timing.END_OF_BURST);
+            }
+        }
+        sentAhead.clear();
+    }
+
+    /**
+     * CraftBridge's own recipes changed and the server is about to send everyone its recipe
+     * packet. A linked client that is not having those packets held back (it does not take the
+     * recipe sync: another mod loader, or the recipe sync is off) restarts JEI on that packet at
+     * once, so it is sent the new catalog first, as every version before 0.20.2 did. Clients
+     * whose packets are held get theirs with the recipe sync, once.
+     */
+    public void catalogsAheadOfRecipePackets() {
+        if (task == -1 || blobs == null || linked.isEmpty()) {
+            return; // disabled, or nobody to tell
+        }
+        for (UUID id : List.copyOf(linked.keySet())) {
+            Player player = plugin.getServer().getPlayer(id);
+            if (player != null && player.isOnline() && !plugin.holdsRecipePackets(player)) {
+                sendCatalog(player, Timing.AHEAD_OF_RECIPE_PACKETS);
             }
         }
     }
@@ -242,6 +273,7 @@ public final class LinkFeature implements CraftBridgePlugin.Feature, PluginMessa
         }
         HandlerList.unregisterAll(this);
         plugin.clientRefresh().catalogs(null);
+        sentAhead.clear();
         // A reload owes every linked client a goodbye, but at shutdown Paper has already
         // flipped isEnabled() to false and sending would throw. The client reads the
         // disconnect as the end of its session anyway, so there is nothing to say.
@@ -336,6 +368,7 @@ public final class LinkFeature implements CraftBridgePlugin.Feature, PluginMessa
     public void onQuit(PlayerQuitEvent event) {
         combos.remove(event.getPlayer().getUniqueId());
         linked.remove(event.getPlayer().getUniqueId());
+        sentAhead.remove(event.getPlayer().getUniqueId());
         guards.remove(event.getPlayer().getUniqueId());
         toldMismatch.remove(event.getPlayer().getUniqueId());
         packResends.remove(event.getPlayer().getUniqueId());
@@ -601,6 +634,10 @@ public final class LinkFeature implements CraftBridgePlugin.Feature, PluginMessa
      * the catalog as 0.19 built it and nothing it does not know.
      */
     private void sendCatalog(Player player) {
+        sendCatalog(player, Timing.NOW);
+    }
+
+    private void sendCatalog(Player player, Timing timing) {
         if (displays == null) {
             return;
         }
@@ -638,10 +675,11 @@ public final class LinkFeature implements CraftBridgePlugin.Feature, PluginMessa
                     + " items, " + JeiDisplays.CATALOG_BYTES / 1024 + " KiB); " + built.catalogDropped()
                     + " custom item(s) will not appear in JEI.");
         }
+        List<Outgoing> out = new ArrayList<>();
         int items = 0;
         if (built.catalog() != null) {
             items = built.catalog().entries().size();
-            send(player, LinkProtocol.CHANNEL_ITEM_CATALOG, LinkProtocol.encode(built.catalog()));
+            out.add(new Outgoing(LinkProtocol.CHANNEL_ITEM_CATALOG, LinkProtocol.encode(built.catalog())));
         }
         int sent = 0;
         int bytes = 0;
@@ -655,10 +693,26 @@ public final class LinkFeature implements CraftBridgePlugin.Feature, PluginMessa
                 if (payload.length > Messenger.MAX_MESSAGE_SIZE) {
                     continue; // cannot happen under PART_BYTES; never hand Bukkit a payload it throws on
                 }
-                send(player, LinkProtocol.CHANNEL_RECIPES, payload);
+                out.add(new Outgoing(LinkProtocol.CHANNEL_RECIPES, payload));
                 bytes += payload.length;
             }
             sent = built.recipes().recipes();
+        }
+        List<byte[]> ahead = sentAhead.remove(player.getUniqueId());
+        if (timing == Timing.END_OF_BURST && same(ahead, out)) {
+            plugin.debug("CraftBridge client link: " + player.getName() + " was sent this catalog ahead of the"
+                    + " recipe packets; not sent again.");
+            return;
+        }
+        if (timing == Timing.AHEAD_OF_RECIPE_PACKETS) {
+            List<byte[]> payloads = new ArrayList<>();
+            for (Outgoing message : out) {
+                payloads.add(message.payload());
+            }
+            sentAhead.put(player.getUniqueId(), payloads);
+        }
+        for (Outgoing message : out) {
+            send(player, message.channel(), message.payload());
         }
         plugin.debug("CraftBridge client link: sent " + player.getName() + " " + items + " custom item(s)"
                 + (takesRecipes ? " and " + sent + " recipe(s) with exact ingredients (" + bytes + " bytes)"
@@ -1087,6 +1141,19 @@ public final class LinkFeature implements CraftBridgePlugin.Feature, PluginMessa
         int notTaken = player.getInventory().removeItem(ask).values().stream()
                 .mapToInt(ItemStack::getAmount).sum();
         return wanted - notTaken;
+    }
+
+    /** Whether {@code out} is byte for byte what was sent before. */
+    private static boolean same(List<byte[]> before, List<Outgoing> out) {
+        if (before == null || before.size() != out.size()) {
+            return false;
+        }
+        for (int i = 0; i < out.size(); i++) {
+            if (!java.util.Arrays.equals(before.get(i), out.get(i).payload())) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private void send(Player player, String channel, byte[] payload) {

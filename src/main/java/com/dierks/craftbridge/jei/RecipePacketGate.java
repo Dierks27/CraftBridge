@@ -35,6 +35,9 @@ public interface RecipePacketGate {
     /** Whether this player's connection is being watched. */
     boolean watching(Player player);
 
+    /** Whether the server's own recipe packets are being held back for this player right now. */
+    boolean holding(Player player);
+
     /** The next time this very packet is sent to this player it passes. */
     void allow(Player player, Object packet);
 
