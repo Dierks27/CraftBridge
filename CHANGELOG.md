@@ -12,10 +12,15 @@ uses `CraftBridgePack` or `CraftBridgeJei`.
   JEI 192 times and froze the game for 45 seconds. For clients that take the recipe sync,
   CraftBridge now holds the server's own recipe packets back and sends one, after the sync,
   when the changes have stopped for half a second. Whichever plugin caused them, and for
-  `/craftbridge reload` and a datapack `/reload` too. Recipe book and tag packets are not
-  touched; vanilla and Bedrock clients get every packet as before. To switch it off, add
-  `coalesce-recipe-packets: false` under `jei: recipe-sync:` in config.yml (the line is not in
-  the bundled file) and run `/craftbridge reload`.
+  `/craftbridge reload` and a datapack reload (`/minecraft:reload`) too. The server's own
+  `/reload` switches CraftBridge off and on as well: it holds until it is disabled and again
+  from the moment it is enabled, so the plugins after it in the load order are covered both
+  ways, and only what the server sends in between reaches the client as it comes (on the test
+  server a `/reload` with 94 recipes of another plugin reached a JEI client as 3 recipe
+  packets). Recipe book and tag packets are not touched; vanilla and Bedrock clients get
+  every packet as before. To switch it off, add `coalesce-recipe-packets: false` under
+  `jei: recipe-sync:` in config.yml (the line is not in the bundled file) and run
+  `/craftbridge reload`.
 * **JEI keeps the server's recipes after a reload.** JEI 26.3 drops its synced recipes on a
   recipe packet that no sync came before ("This Paper server does not provide recipes to
   JEI"), and CraftBridge did not send the sync again: it only noticed a change in the *number*

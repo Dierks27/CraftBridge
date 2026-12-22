@@ -80,7 +80,9 @@ public final class CraftBridgePlugin extends JavaPlugin {
             root.setTabCompleter(executor);
         }
 
+        watchOnlineJeiClients();
         enableFeatures();
+        settleRecipeGate();
         getLogger().info("CraftBridge " + getPluginMeta().getVersion() + " enabled with: " + enabledFeatureNames());
     }
 
@@ -148,14 +150,34 @@ public final class CraftBridgePlugin extends JavaPlugin {
         migrateConfig(); // re-reads config.yml afterwards
         this.config = new CraftBridgeConfig(this);
         this.containerAccess = new ContainerAccess(this);
+        watchOnlineJeiClients();
         enableFeatures();
         settleRecipeGate();
         getLogger().info("CraftBridge reloaded with: " + enabledFeatureNames());
     }
 
     /**
+     * Players are online while the features are (re)built: the server's own {@code /reload}, a
+     * plugin manager loading CraftBridge late, or {@code /craftbridge reload}. Hold the recipe
+     * packets of those who take the recipe sync from here on, before any feature registers a
+     * recipe, and not only from the first sync the new recipe sync feature sends them: by then
+     * this plugin and every plugin enabled after it have registered their recipes, a recipe
+     * packet each. The recipe sync feature asks for one send as it enables, which makes up for
+     * what is held; {@link #settleRecipeGate} lets everyone go if it did not come up.
+     */
+    private void watchOnlineJeiClients() {
+        if (!config.jeiRecipeSyncEnabled() || getServer().getOnlinePlayers().isEmpty()) {
+            return;
+        }
+        RecipePacketGate gate = recipeGate();
+        if (gate != null) {
+            RecipeSyncFeature.watchListening(gate, getServer().getOnlinePlayers(), config.jeiCoalesceRecipePackets());
+        }
+    }
+
+    /**
      * The gate outlives the features so that a reload's own recipe changes are held like any
-     * other. If the reload left no working recipe sync to send what was held, let it all go.
+     * other. If no working recipe sync came up to send what was held, let it all go.
      */
     private void settleRecipeGate() {
         RecipeSyncFeature sync = feature(RecipeSyncFeature.class);

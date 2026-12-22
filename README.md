@@ -388,6 +388,15 @@ client:
   recipes. The line is not in the bundled config.yml. If the handler does not fit a future
   Paper build the console says so once at startup and the plugin runs the same way.
 
+  The server's own `/reload` disables and enables every plugin, CraftBridge included. It
+  holds until it is disabled (it first lets each connection catch up with the packets already
+  sent, then makes up for what it held with one recipe packet) and again from the moment it is
+  enabled, for the clients that are online, before it registers a recipe of its own. So the
+  plugins after CraftBridge in the load order, which are disabled before it and enabled after
+  it, are covered both ways. What the server sends in between (its datapack reload, and the
+  plugins before CraftBridge in the load order) reaches the client as it comes, a JEI restart
+  each; either way the reload ends with the sync and one recipe packet.
+
   A client with the mod that does not take the recipe sync (another mod loader) is not held
   either: it gets the server's recipe packets as they come, and when CraftBridge's own
   recipes change it is sent its catalog ahead of the packet, as before 0.20.2.

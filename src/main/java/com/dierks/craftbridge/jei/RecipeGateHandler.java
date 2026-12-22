@@ -1,9 +1,15 @@
 package com.dierks.craftbridge.jei;
 
+import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.ChannelPromise;
+import io.netty.util.concurrent.Future;
 
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -34,6 +40,48 @@ public final class RecipeGateHandler extends ChannelOutboundHandlerAdapter {
 
     public GateLedger ledger() {
         return ledger;
+    }
+
+    /**
+     * Wait until the network thread of each of these connections has dealt with everything the
+     * calling thread has sent it so far.
+     *
+     * <p>The server thread only hands a packet to the connection's network thread, which runs it
+     * through the pipeline (and through this handler) a moment later. So "stop holding", said on
+     * the server thread, would also let through the recipe packets that were sent before it and
+     * have not reached the handler yet: with a hundred of them written in one tick, most of them.
+     * Whoever takes a gate out waits here first. Never called from a network thread.
+     *
+     * @param millis the longest to wait, for all of them together
+     * @return false when the time ran out first (or the wait was cut short); letting go then is
+     *         as good as it gets
+     */
+    public static boolean awaitWritten(Collection<? extends Channel> channels, long millis) {
+        List<Future<?>> marks = new ArrayList<>();
+        for (Channel channel : channels) {
+            try {
+                if (!channel.eventLoop().inEventLoop()) {
+                    marks.add(channel.eventLoop().submit(RecipeGateHandler::mark)); // runs after what is queued now
+                }
+            } catch (RuntimeException ex) {
+                // Not on a network thread any more (closed and deregistered): nothing of its is waiting.
+            }
+        }
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis);
+        for (Future<?> mark : marks) {
+            long left = deadline - System.nanoTime();
+            try {
+                if (left <= 0 || !mark.awaitUninterruptibly(left, TimeUnit.NANOSECONDS)) {
+                    return false;
+                }
+            } catch (RuntimeException ex) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void mark() {
     }
 
     @Override

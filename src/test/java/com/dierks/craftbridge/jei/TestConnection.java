@@ -21,4 +21,8 @@ final class TestConnection {
     static EmbeddedChannel open(ChannelHandler... handlers) {
         return new EmbeddedChannel(handlers);
     }
+
+    /** For a test that makes its own channel: the logging set up above, before Netty is first used. */
+    static void quietNetty() {
+    }
 }

@@ -119,9 +119,36 @@ public final class RecipeSyncFeature implements CraftBridgePlugin.Feature, Liste
         // Players already online (a /craftbridge reload): not sent here but with everything else
         // the reload changed, once. The reload has just removed and re-added CraftBridge's own
         // recipes, so a send is on its way anyway, and two would restart their JEI twice.
+        // Their recipe packets are held already: the plugin started watching them before it
+        // enabled any feature (CraftBridgePlugin#watchOnlineJeiClients), and this send is what
+        // makes up for the packets held since.
         if (!Bukkit.getOnlinePlayers().isEmpty()) {
             plugin.clientRefresh().request(ClientRefresh.RECIPES);
         }
+    }
+
+    /**
+     * Watch the connection of every player who takes the recipe sync, before they have been sent
+     * one: the players who are online as the plugin is enabled. After the server's own
+     * {@code /reload} that is a new plugin with a gate that watches nobody (the old one let
+     * everyone go as it was disabled), and this plugin and those enabled after it go on to
+     * register their recipes in the same tick, one recipe packet each to every player. Watched
+     * only from the first sync, which comes after all of that, a JEI client got every one.
+     *
+     * <p>Must be followed by a request to {@link ClientRefresh}: {@link #flush} then sends each of
+     * them the sync and the one recipe packet that makes up for those held, and lets go of anyone
+     * it does not send to.
+     *
+     * @return how many are watched
+     */
+    public static int watchListening(RecipePacketGate gate, Iterable<? extends Player> online, boolean hold) {
+        int n = 0;
+        for (Player player : online) {
+            if (player.getListeningPluginChannels().contains(CHANNEL) && gate.watch(player, hold)) {
+                n++;
+            }
+        }
+        return n;
     }
 
     @Override

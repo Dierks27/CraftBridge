@@ -39,6 +39,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class PaperRecipePacketGate implements RecipePacketGate {
 
     private static final String NAME = "craftbridge_recipe_gate";
+    /**
+     * The longest {@link #releaseAll} waits for the network threads to catch up with the server
+     * thread. Normally a few milliseconds; a second or so after a reload that changed a hundred
+     * recipes. When it runs out the handlers are taken out anyway.
+     */
+    private static final long SETTLE_MS = 3000;
 
     /** Server thread only. */
     private final Map<UUID, Watch> watches = new HashMap<>();
@@ -128,10 +134,15 @@ public final class PaperRecipePacketGate implements RecipePacketGate {
 
     @Override
     public void releaseAll() {
-        for (Watch watch : List.copyOf(watches.values())) {
+        List<Watch> all = List.copyOf(watches.values());
+        watches.clear();
+        // The plugin is being disabled, often in the middle of a reload: the plugins disabled just
+        // before it have removed their recipes in this same tick, and most of those packets are
+        // still on their way to the handlers. Taken out now, the handlers would let them through.
+        RecipeGateHandler.awaitWritten(all.stream().map(Watch::channel).toList(), SETTLE_MS);
+        for (Watch watch : all) {
             stop(watch);
         }
-        watches.clear();
     }
 
     @Override

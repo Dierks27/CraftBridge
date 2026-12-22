@@ -50,7 +50,12 @@ public interface RecipePacketGate {
      */
     void release(Player player);
 
-    /** {@link #release} for everyone. */
+    /**
+     * {@link #release} for everyone, once every connection has caught up with what the server has
+     * sent it so far: a packet sent a moment ago may not have reached the gate yet, and would
+     * slip through as the gate is taken out. Waits briefly for that; meant for when the plugin
+     * is disabled, not for the middle of a tick's work.
+     */
     void releaseAll();
 
     /** The player left: drop what is kept for them. */
