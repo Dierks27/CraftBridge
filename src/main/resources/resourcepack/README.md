@@ -394,7 +394,7 @@ offered.
 | `/craftbridge pack` | how the pack is sent, who loaded it, the custom item art, and (new) the sources, the vanilla changes, glyph count, conflicts and warnings |
 | `/craftbridge pack rebuild` | read every source again, build, re-send to everyone online |
 | `/craftbridge pack glyphs` | every glyph key and its character |
-| `resource-pack.required` | `true` (the default since 0.19.0): no "decline" on the prompt. Menus drawn with glyphs only look right with the pack |
+| `resource-pack.required` | `true` (the default since 0.19.0): no "decline" on the prompt, and joining waits at the prompt until it is answered. `false`: let in after a minute without an answer and asked again in the world. A failed download is let in either way. Menus drawn with glyphs only look right with the pack |
 | `resource-pack.prompt` | the text on the download screen |
 | `resource-pack.id` | the pack's id on clients; keep it |
 | `resource-pack.priority` | source ids, highest first; decides conflicts |

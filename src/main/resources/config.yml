@@ -228,6 +228,10 @@ custom-items:
 resource-pack:
   enabled: true
   # true: the client's prompt has no "decline", and a player who declines is not let in.
+  # Joining waits at the prompt until it is answered, however long that takes. false: after
+  # a minute without an answer the player is let in and asked again in the world.
+  # Either way a player whose game could not download or load the pack is let in without
+  # it, is told so, and the console names the address that failed.
   # Menus and icons drawn by the pack only look right with it, so it is on by default.
   required: true
   # Shown on the client's "download this pack?" screen (MiniMessage).
