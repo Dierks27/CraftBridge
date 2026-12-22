@@ -44,7 +44,7 @@ public final class JeiRegistrations implements CraftBridgeJei {
     private Runnable refresh = () -> {
     };
 
-    /** What {@link #requestRefresh()} runs; the link feature sets it while it is enabled. */
+    /** What {@link #requestRefresh()} runs; the plugin points it at its {@code ClientRefresh}. */
     public void onRefresh(Runnable refresh) {
         this.refresh = refresh == null ? () -> {
         } : refresh;

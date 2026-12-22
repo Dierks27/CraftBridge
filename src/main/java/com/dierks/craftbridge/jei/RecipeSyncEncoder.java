@@ -19,14 +19,30 @@ public interface RecipeSyncEncoder {
      */
     Encoded encode(Set<String> recipeTypeIds);
 
-    /** Re-send the vanilla recipe data to one player so JEI restarts with the synced recipes. */
-    void resendRecipes(Player player);
+    /**
+     * Re-send the vanilla recipe data to one player so JEI restarts with the synced recipes.
+     *
+     * @param beforeSend handed the recipe packet just before it is sent, or null. The
+     *                   {@link RecipePacketGate} is told through this which packet is
+     *                   CraftBridge's own and may pass
+     */
+    void resendRecipes(Player player, java.util.function.Consumer<Object> beforeSend);
 
     /**
      * How many recipes the server currently has, of every type. Cheap: used to notice that
      * some other plugin registered or removed a recipe and the snapshot is stale.
      */
     int liveRecipeCount();
+
+    /**
+     * An object the server replaces every time its recipe set changes in any way: a recipe
+     * added, removed, all of them cleared, a datapack reload. Compared by identity, every tick
+     * and before every send, so it must cost nothing to fetch.
+     *
+     * <p>The count alone cannot tell: a plugin that reloads removes its recipes and adds them
+     * back within one tick, and ends with exactly as many as it started with.
+     */
+    Object changeToken();
 
     /**
      * Encode one recipe exactly as the payload would, decode it straight back, and hand back

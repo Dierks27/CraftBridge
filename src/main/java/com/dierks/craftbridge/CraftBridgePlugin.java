@@ -5,7 +5,9 @@ import com.dierks.craftbridge.config.ConfigMigrator;
 import com.dierks.craftbridge.config.CraftBridgeConfig;
 import com.dierks.craftbridge.gui.MenuListener;
 import com.dierks.craftbridge.integration.ContainerAccess;
+import com.dierks.craftbridge.jei.ClientRefresh;
 import com.dierks.craftbridge.jei.JeiTransferFeature;
+import com.dierks.craftbridge.jei.RecipePacketGate;
 import com.dierks.craftbridge.jei.RecipeSyncFeature;
 import com.dierks.craftbridge.link.JeiRegistrations;
 import com.dierks.craftbridge.link.LinkFeature;
@@ -42,6 +44,15 @@ public final class CraftBridgePlugin extends JavaPlugin {
     private PackSources packSources;
     /** What other plugins registered for JEI (items, recipe slots, identity keys); kept across reload. */
     private final JeiRegistrations jeiRegistrations = new JeiRegistrations();
+    /**
+     * When clients are sent the recipes and the item catalog again: once per burst of changes.
+     * The plugin's own, so that a request made while /craftbridge reload rebuilds the features is kept.
+     */
+    private final ClientRefresh clientRefresh = new ClientRefresh((doing, ex) ->
+            getLogger().log(Level.WARNING, "Bringing JEI clients up to date failed while " + doing, ex));
+    /** Holds back the server's own recipe packets for JEI clients; null when it does not load on this server. */
+    private RecipePacketGate recipeGate;
+    private boolean recipeGateTried;
     /** Set at ServerLoadEvent: every plugin has enabled (and registered its pack art). */
     private boolean serverLoaded;
 
@@ -57,6 +68,10 @@ public final class CraftBridgePlugin extends JavaPlugin {
         getServer().getServicesManager().register(CraftBridgeJei.class, jeiRegistrations, this, ServicePriority.Normal);
 
         getServer().getPluginManager().registerEvents(new MenuListener(this), this);
+        // Another plugin's items or recipes changed (CraftBridgeJei.requestRefresh): its catalog is
+        // sent again with everything else that changed in the same burst, once.
+        jeiRegistrations.onRefresh(() -> clientRefresh.request(ClientRefresh.CATALOGS));
+        getServer().getScheduler().runTaskTimer(this, clientRefresh::tick, 1L, 1L);
 
         PluginCommand root = getCommand("craftbridge");
         if (root != null) {
@@ -72,6 +87,9 @@ public final class CraftBridgePlugin extends JavaPlugin {
     @Override
     public void onDisable() {
         disableFeatures();
+        if (recipeGate != null) {
+            recipeGate.releaseAll(); // nobody is left waiting for a recipe packet this plugin held back
+        }
         getServer().getServicesManager().unregisterAll(this);
     }
 
@@ -131,7 +149,19 @@ public final class CraftBridgePlugin extends JavaPlugin {
         this.config = new CraftBridgeConfig(this);
         this.containerAccess = new ContainerAccess(this);
         enableFeatures();
+        settleRecipeGate();
         getLogger().info("CraftBridge reloaded with: " + enabledFeatureNames());
+    }
+
+    /**
+     * The gate outlives the features so that a reload's own recipe changes are held like any
+     * other. If the reload left no working recipe sync to send what was held, let it all go.
+     */
+    private void settleRecipeGate() {
+        RecipeSyncFeature sync = feature(RecipeSyncFeature.class);
+        if (recipeGate != null && (sync == null || !sync.isActive())) {
+            recipeGate.releaseAll();
+        }
     }
 
     /**
@@ -183,6 +213,32 @@ public final class CraftBridgePlugin extends JavaPlugin {
     /** What other plugins registered for JEI (the {@link CraftBridgeJei} service). */
     public JeiRegistrations jeiRegistrations() {
         return jeiRegistrations;
+    }
+
+    /** Where every "clients need the recipes or the catalog again" goes; see {@link ClientRefresh}. */
+    public ClientRefresh clientRefresh() {
+        return clientRefresh;
+    }
+
+    /**
+     * The gate that holds back the server's own recipe packets for JEI clients, or null when its
+     * server-internals class does not load on this Paper build (logged once; the recipe sync then
+     * works as before, without it).
+     */
+    public RecipePacketGate recipeGate() {
+        if (!recipeGateTried) {
+            recipeGateTried = true;
+            try {
+                recipeGate = (RecipePacketGate) Class.forName("com.dierks.craftbridge.jei.nms.PaperRecipePacketGate")
+                        .getDeclaredConstructor().newInstance();
+            } catch (Throwable t) {
+                getLogger().warning("JEI recipe sync: recipe packets cannot be coalesced on this Paper build (" + t
+                        + "). JEI clients are still sent the full recipe sync after every change, but restart"
+                        + " JEI once for each recipe packet the server sends.");
+                recipeGate = null;
+            }
+        }
+        return recipeGate;
     }
 
     /** Whether ServerLoadEvent has fired: every plugin has enabled. */

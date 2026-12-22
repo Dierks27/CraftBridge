@@ -32,8 +32,10 @@ import java.util.Set;
  *
  * <p>After any change: {@code Bukkit.updateRecipes()} re-sends the recipe data to every
  * client and every online player discovers the recipe in their recipe book. JEI clients
- * get the new recipe through CraftBridge's own recipe sync (a later PR); until then the
- * console line printed by {@link #notifyClients} says how to refresh them.
+ * get the new recipe through CraftBridge's own recipe sync, and the mod its item catalog:
+ * both are asked for through {@link com.dierks.craftbridge.jei.ClientRefresh}, which sends
+ * them once however many recipes changed. With the recipe sync switched off the console
+ * line printed by {@link #notifyClients} says how to refresh JEI clients.
  */
 public final class RecipeRegistry {
 
@@ -47,7 +49,7 @@ public final class RecipeRegistry {
         this.customItems = customItems;
     }
 
-    /** Called after the registered recipe set changes (used by the JEI recipe sync). */
+    /** Called after the registered recipe set changes. */
     public void onChange(Runnable listener) {
         changeListeners.add(listener);
     }
@@ -277,6 +279,10 @@ public final class RecipeRegistry {
 
     /** Push the current recipe set to connected clients and unlock ours in their recipe books. */
     public void notifyClients() {
+        // The catalog and the recipe sync, once the changes stop: a save is one change, a
+        // reload is every recipe removed and added again.
+        plugin.clientRefresh().request(com.dierks.craftbridge.jei.ClientRefresh.CATALOGS
+                | com.dierks.craftbridge.jei.ClientRefresh.RECIPES);
         for (Runnable listener : changeListeners) {
             try {
                 listener.run();
@@ -295,7 +301,7 @@ public final class RecipeRegistry {
         for (Player p : Bukkit.getOnlinePlayers()) {
             unlockFor(p);
         }
-        if (changeListeners.isEmpty()) {
+        if (!plugin.config().jeiRecipeSyncEnabled()) {
             plugin.getLogger().info("Recipes changed. Vanilla clients are up to date; JEI clients need to rejoin "
                     + "(or an admin runs /jeiproxy handshake <player>) because features.jei-recipe-sync is off.");
         }

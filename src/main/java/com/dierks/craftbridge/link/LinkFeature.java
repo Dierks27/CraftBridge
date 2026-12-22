@@ -91,8 +91,6 @@ public final class LinkFeature implements CraftBridgePlugin.Feature, PluginMessa
     private ItemBlobs blobs;
     /** Builds each player's item catalog and recipes; null until enabled. */
     private JeiDisplays displays;
-    /** A re-send to everyone is already queued for the next tick. */
-    private boolean refreshQueued;
     /** Players whose items are about to be sent again because their client answered a resource pack. */
     private final java.util.Set<UUID> packResends = new java.util.HashSet<>();
     /** Null when the menu ids could not be read: middle-click sorting is then never offered. */
@@ -137,7 +135,11 @@ public final class LinkFeature implements CraftBridgePlugin.Feature, PluginMessa
             return; // already logged; the plugin runs on without the link
         }
         displays = new JeiDisplays(plugin, blobs, this::blob, plugin.jeiRegistrations());
-        plugin.jeiRegistrations().onRefresh(this::refreshSoon);
+        // Everything that changes a catalog asks ClientRefresh: a saved or deleted recipe or
+        // custom item, another plugin's requestRefresh, another plugin's recipes changing. It
+        // calls back once per burst, before the recipe sync sends the recipe packet that makes
+        // a client's JEI start again and read the catalog.
+        plugin.clientRefresh().catalogs(this::resendCatalogs);
         menus = MenuIds.create(plugin);
         Messenger messenger = plugin.getServer().getMessenger();
         for (String channel : INCOMING) {
@@ -153,28 +155,6 @@ public final class LinkFeature implements CraftBridgePlugin.Feature, PluginMessa
                 + " on " + LinkProtocol.CHANNEL_HELLO + " (players without the mod are unaffected).");
         // After /craftbridge reload: next tick, once the command has finished and every feature is up.
         plugin.getServer().getScheduler().runTask(plugin, this::relinkOnlineClients);
-        // A saved/deleted recipe or custom item changes what the catalog should hold. The
-        // registry runs its listeners before Bukkit.updateRecipes(), so the new catalog reaches
-        // a linked client ahead of the recipe packets that make its JEI restart and re-read it.
-        RecipeFeature recipes = plugin.feature(RecipeFeature.class);
-        if (recipes != null) {
-            recipes.registry().onChange(this::resendCatalogs);
-        }
-    }
-
-    /**
-     * Another plugin's items or recipes changed ({@code CraftBridgeJei.requestRefresh}): send
-     * everyone theirs again on the next tick, once, however many asked.
-     */
-    private void refreshSoon() {
-        if (task == -1 || refreshQueued || !plugin.isEnabled()) {
-            return;
-        }
-        refreshQueued = true;
-        plugin.getServer().getScheduler().runTask(plugin, () -> {
-            refreshQueued = false;
-            resendCatalogs();
-        });
     }
 
     /**
@@ -210,10 +190,13 @@ public final class LinkFeature implements CraftBridgePlugin.Feature, PluginMessa
         }, PACK_RESEND_TICKS);
     }
 
-    /** Send every linked player the catalog again (the recipes or custom items changed). */
+    /**
+     * Send every linked player the catalog and the exact recipes again: the recipes or the
+     * custom items changed, and the burst of changes is over ({@code ClientRefresh}).
+     */
     private void resendCatalogs() {
         if (task == -1 || blobs == null || linked.isEmpty()) {
-            return; // disabled (a listener on a registry that outlived us), or nobody to tell
+            return; // disabled, or nobody to tell
         }
         for (UUID id : List.copyOf(linked.keySet())) {
             Player player = plugin.getServer().getPlayer(id);
@@ -239,7 +222,9 @@ public final class LinkFeature implements CraftBridgePlugin.Feature, PluginMessa
         for (Player player : plugin.getServer().getOnlinePlayers()) {
             if (!linked.containsKey(player.getUniqueId())
                     && player.getListeningPluginChannels().contains(LinkProtocol.CHANNEL_HELLO)) {
-                link(player, "unknown (re-linked after a reload)");
+                // The reload changed recipes too, so the catalog is already on its way with the
+                // recipe sync, once (ClientRefresh); only when nothing is pending is it sent here.
+                link(player, "unknown (re-linked after a reload)", !plugin.clientRefresh().pending());
                 relinked++;
             }
         }
@@ -256,7 +241,7 @@ public final class LinkFeature implements CraftBridgePlugin.Feature, PluginMessa
             task = -1;
         }
         HandlerList.unregisterAll(this);
-        plugin.jeiRegistrations().onRefresh(null);
+        plugin.clientRefresh().catalogs(null);
         // A reload owes every linked client a goodbye, but at shutdown Paper has already
         // flipped isEnabled() to false and sending would throw. The client reads the
         // disconnect as the end of its session anyway, so there is nothing to say.
@@ -416,11 +401,15 @@ public final class LinkFeature implements CraftBridgePlugin.Feature, PluginMessa
     }
 
     private void onHello(Player player, LinkProtocol.ClientHello hello) {
-        link(player, hello.modVersion());
+        link(player, hello.modVersion(), true);
     }
 
-    /** Start (or restart) the link with a player whose client runs the mod. */
-    private void link(Player player, String modVersion) {
+    /**
+     * Start (or restart) the link with a player whose client runs the mod.
+     *
+     * @param catalogNow false when the catalog is about to be sent to everyone anyway
+     */
+    private void link(Player player, String modVersion, boolean catalogNow) {
         linked.put(player.getUniqueId(), new Linked(modVersion));
         plugin.getLogger().info("CraftBridge client link: " + player.getName() + " has the mod (version "
                 + modVersion + "); phantom slots stay on until it confirms it is showing storage.");
@@ -429,7 +418,9 @@ public final class LinkFeature implements CraftBridgePlugin.Feature, PluginMessa
         // cannot display anything leave the player with nothing.
         send(player, LinkProtocol.CHANNEL_HELLO, LinkProtocol.encode(new LinkProtocol.ServerHello(
                 plugin.getPluginMeta().getVersion(), helloFlags(player))));
-        sendCatalog(player);
+        if (catalogNow) {
+            sendCatalog(player);
+        }
         push(player, true);
     }
 

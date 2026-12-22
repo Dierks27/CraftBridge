@@ -102,6 +102,16 @@ public final class CraftBridgeConfig {
                 : types;
     }
 
+    /**
+     * {@code jei.recipe-sync.coalesce-recipe-packets}: hold back the recipe packets the server
+     * sends a JEI client by itself, so its JEI restarts once per burst of recipe changes instead
+     * of once per recipe. On unless config.yml says false. The setting is not in the bundled
+     * config.yml (it is a switch for a problem, not something to tune); the README names it.
+     */
+    public boolean jeiCoalesceRecipePackets() {
+        return raw.getBoolean("jei.recipe-sync.coalesce-recipe-packets", true);
+    }
+
     // ---- sorting --------------------------------------------------------------
 
     public SortTrigger sortDefaultTrigger() {
