@@ -30,7 +30,7 @@ class RecipeGateTest {
     private final AtomicBoolean seen = new AtomicBoolean();
 
     private EmbeddedChannel connection(GateLedger ledger) {
-        return new EmbeddedChannel(new RecipeGateHandler(RecipePacket.class, ledger, seen));
+        return TestConnection.open(new RecipeGateHandler(RecipePacket.class, ledger, seen));
     }
 
     private static List<Object> sent(EmbeddedChannel channel) {

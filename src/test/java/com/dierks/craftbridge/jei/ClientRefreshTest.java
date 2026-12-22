@@ -147,7 +147,7 @@ class ClientRefreshTest {
     void aPluginReloadReachesAJeiClientAsOneSyncAndOneRecipePacket() {
         AtomicBoolean seen = new AtomicBoolean();
         GateLedger ledger = new GateLedger(true);
-        EmbeddedChannel connection = new EmbeddedChannel(new RecipeGateHandler(RecipePacket.class, ledger, seen));
+        EmbeddedChannel connection = TestConnection.open(new RecipeGateHandler(RecipePacket.class, ledger, seen));
         int[] serverPackets = {0};
         Object[] recipeSet = {new Object()};
         Object[] lastSeen = {recipeSet[0]};
@@ -201,7 +201,7 @@ class ClientRefreshTest {
     void withoutHoldingTheReloadStillEndsWithASyncBeforeTheLastRecipePacket() {
         AtomicBoolean seen = new AtomicBoolean();
         GateLedger ledger = new GateLedger(false);
-        EmbeddedChannel connection = new EmbeddedChannel(new RecipeGateHandler(RecipePacket.class, ledger, seen));
+        EmbeddedChannel connection = TestConnection.open(new RecipeGateHandler(RecipePacket.class, ledger, seen));
         refresh.watcher(() -> {
             if (seen.getAndSet(false)) {
                 refresh.request(ClientRefresh.RECIPES);
