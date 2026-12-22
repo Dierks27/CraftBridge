@@ -94,6 +94,29 @@ final class PackOffers {
         };
     }
 
+    /** What an answer given at the join does to the record of who has the pack loaded. */
+    enum Loaded {
+        LOADED,
+        NOT_LOADED,
+        AS_IT_WAS
+    }
+
+    /**
+     * An answer given at the join always moves on the offer it answers ({@link #after}), and so
+     * ends that connection's wait. The record of who has the pack loaded is another matter: it is
+     * kept per player, and a player can have two connections at the join at once (the server only
+     * turns a second login away when the first is already in the world). Only the connection that
+     * was offered the pack last writes it.
+     *
+     * @param current the offer answered is still the player's current one
+     */
+    static Loaded loadedAfter(Answer answer, boolean current) {
+        if (!current || !answer.terminal()) {
+            return Loaded.AS_IT_WAS;
+        }
+        return answer == Answer.SUCCESSFULLY_LOADED ? Loaded.LOADED : Loaded.NOT_LOADED;
+    }
+
     /** What the join does next. */
     enum Wait {
         /** Keep the player at the join. */

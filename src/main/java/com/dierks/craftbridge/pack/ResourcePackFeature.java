@@ -312,7 +312,10 @@ public final class ResourcePackFeature implements CraftBridgePlugin.Feature, Lis
             server.stop();
             server = null;
         }
-        delivery = null; // ends every join still waiting on the prompt; it is offered again in the world
+        // Ends every join still waiting on the prompt; the pack is offered again in the world. It
+        // stays null: a reload builds a new feature (CraftBridgePlugin#enableFeatures) and this
+        // one is not enabled again, so a waiting join cannot miss it between two of its looks.
+        delivery = null;
         offers.clear();
     }
 
@@ -697,8 +700,10 @@ public final class ResourcePackFeature implements CraftBridgePlugin.Feature, Lis
             Thread.currentThread().interrupt();
         }
         if (!connection.isConnected()) {
-            offers.remove(id, offer);
-            LOADED.remove(id, to.sha1());
+            // Only what this connection put there: a newer one of the same player keeps its own.
+            if (offers.remove(id, offer)) {
+                LOADED.remove(id, to.sha1());
+            }
         } else if (waited && offer.state != PackOffers.State.LOADED) {
             plugin.debug("Resource pack: " + name + " goes on into the world with the pack "
                     + offer.state.name().toLowerCase(java.util.Locale.ROOT).replace('_', ' ') + ".");
@@ -708,14 +713,21 @@ public final class ResourcePackFeature implements CraftBridgePlugin.Feature, Lis
     /** The client's answer to the offer made at the join. Runs on the server thread. */
     private void answeredWhileJoining(UUID id, String name, Offer offer, ResourcePackStatus status) {
         PackOffers.Answer answer = PackOffers.Answer.of(status.name());
-        if (answer == null || offers.get(id) != offer) {
-            return; // an answer this version does not know, or one for an earlier connection
+        if (answer == null) {
+            return; // an answer this version does not know
         }
+        // Always, whoever holds the player's place in the map by now: this is the answer of the
+        // connection the offer was made to, and that connection's join is waiting on nothing
+        // else. Dropping it because the offer is no longer the player's current one (a second
+        // connection of the same account makes it that) would leave the first at the join for
+        // ever with a required pack, whatever it answered.
         offer.answered(answer);
-        if (answer == PackOffers.Answer.SUCCESSFULLY_LOADED) {
-            LOADED.put(id, offer.to.sha1());
-        } else if (answer.terminal()) {
-            LOADED.remove(id);
+        // Who has the pack loaded is kept per player, so only their current connection says.
+        switch (PackOffers.loadedAfter(answer, offers.get(id) == offer)) {
+            case LOADED -> LOADED.put(id, offer.to.sha1());
+            case NOT_LOADED -> LOADED.remove(id);
+            case AS_IT_WAS -> {
+            }
         }
         if (answer.failed()) {
             // No PlayerResourcePackStatusEvent is fired before the player is in the world, so

@@ -189,6 +189,44 @@ class PackOffersTest {
                 "the pack is not sent any more");
     }
 
+    // ---- two connections of one player at the join ---------------------------------------------
+
+    /**
+     * The server turns a second login away only when the first is already in the world, so one
+     * account can be at the join twice. The second takes over the player's place in what is kept
+     * per player; the first is still at its prompt, and its join waits on its own answer alone.
+     */
+    @Test
+    void anAnswerEndsTheWaitOfTheConnectionThatGaveItEvenWhenANewerOneHasTakenItsPlace() {
+        boolean current = false;
+        for (boolean required : new boolean[]{REQUIRED, OPTIONAL}) {
+            State first = State.UNANSWERED;
+            assertEquals(Wait.WAIT, joining(first, required, 5_000, 5_000));
+            for (Answer answer : new Answer[]{Answer.ACCEPTED, Answer.DOWNLOADED, Answer.SUCCESSFULLY_LOADED}) {
+                first = PackOffers.after(answer);
+                assertEquals(PackOffers.Loaded.AS_IT_WAS, PackOffers.loadedAfter(answer, current),
+                        "what is kept for the player is the newer connection's to write");
+            }
+            assertEquals(Wait.GO_ON, joining(first, required, 20_000, 0),
+                    "pressed Proceed and loaded the pack: in, not held at the join for ever");
+        }
+        assertEquals(Wait.REFUSE, joining(PackOffers.after(Answer.DECLINED), REQUIRED, 20_000, 0));
+        assertEquals(PackOffers.Loaded.AS_IT_WAS, PackOffers.loadedAfter(Answer.DECLINED, current));
+        assertEquals(PackOffers.Loaded.AS_IT_WAS, PackOffers.loadedAfter(Answer.FAILED_DOWNLOAD, current));
+    }
+
+    @Test
+    void thePlayersCurrentConnectionSaysWhetherTheyHaveThePack() {
+        boolean current = true;
+        assertEquals(PackOffers.Loaded.LOADED, PackOffers.loadedAfter(Answer.SUCCESSFULLY_LOADED, current));
+        assertEquals(PackOffers.Loaded.AS_IT_WAS, PackOffers.loadedAfter(Answer.ACCEPTED, current), "still on its way");
+        assertEquals(PackOffers.Loaded.AS_IT_WAS, PackOffers.loadedAfter(Answer.DOWNLOADED, current));
+        for (Answer answer : new Answer[]{Answer.DECLINED, Answer.FAILED_DOWNLOAD, Answer.INVALID_URL,
+                Answer.FAILED_RELOAD, Answer.DISCARDED}) {
+            assertEquals(PackOffers.Loaded.NOT_LOADED, PackOffers.loadedAfter(answer, current), answer.name());
+        }
+    }
+
     // ---- Bedrock ------------------------------------------------------------------------------
 
     @Test
