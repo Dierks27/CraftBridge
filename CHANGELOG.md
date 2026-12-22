@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.20.2
+
+Fixes from a check with a real 26.3 client (Fabric, JEI 31.17). No new commands, no change to
+the link protocol: every version of the mod works as before, and so does every plugin that
+uses `CraftBridgePack` or `CraftBridgeJei`.
+
+* **A plugin reload no longer freezes JEI clients.** Paper re-sends the recipe packet to every
+  player for each single `Bukkit.addRecipe` and `Bukkit.removeRecipe`, and JEI starts again
+  from nothing on each one: `/hcm reload` (about 190 of them in one tick) restarted a client's
+  JEI 192 times and froze the game for 45 seconds. For clients that take the recipe sync,
+  CraftBridge now holds the server's own recipe packets back and sends one, after the sync,
+  when the changes have stopped for half a second. Whichever plugin caused them, and for
+  `/craftbridge reload` and a datapack `/reload` too. Recipe book and tag packets are not
+  touched; vanilla and Bedrock clients get every packet as before. To switch it off, add
+  `coalesce-recipe-packets: false` under `jei: recipe-sync:` in config.yml (the line is not in
+  the bundled file) and run `/craftbridge reload`.
+* **JEI keeps the server's recipes after a reload.** JEI 26.3 drops its synced recipes on a
+  recipe packet that no sync came before ("This Paper server does not provide recipes to
+  JEI"), and CraftBridge did not send the sync again: it only noticed a change in the *number*
+  of recipes, and a reload ends with as many as it began with. It now looks every tick at an
+  object the server replaces on every recipe change, and it sees every recipe packet the
+  server sends a JEI client, so a bare `Bukkit.updateRecipes()` is followed by the sync as
+  well. This part works with the setting above off, too.
+* **One send per burst.** A saved recipe or custom item, another plugin's
+  `CraftBridgeJei.requestRefresh()` and a recipe change anywhere on the server are collected
+  for half a second (five at most, if they never stop). Each client is then sent, once and in
+  this order: the item catalog and exact recipes (players with the mod), the recipe sync, one
+  recipe packet. A `/craftbridge reload` used to send the catalog and the sync twice.
+* **A required pack is waited for.** The join waited one minute for an answer to the pack
+  prompt and then let the player in whatever had happened; a client drops an unanswered
+  prompt when it enters the world, and nobody asked again, so the player had no pack and no
+  prompt (`required: true` included). Now, with `resource-pack.required: true` the join waits
+  at the prompt for as long as the connection is open, the way vanilla does for a server's
+  own required pack. With `required: false` the player is let in after a minute and the
+  prompt comes up again in the world.
+* **Declined and failed.** With `required: true` a client that declines and does not leave by
+  itself is disconnected with vanilla's "This server requires a custom resource pack" (a
+  vanilla client already leaves when it declines). A client that could not download or load
+  the pack is let in without it, required or not, so a pack address that is down never locks
+  everyone out; the player is told once in chat, and the console now names the address for a
+  failure at the join as well (it was silent there).
+* A connection that loaded the pack and closed before reaching the world no longer makes the
+  next join skip the offer. A pack rebuilt while someone is at the prompt is offered to them
+  in the world.
+* The console no longer says "JEI clients need to rejoin ... because features.jei-recipe-sync
+  is off" on every `/craftbridge reload` while the recipe sync is on.
+
 ## 0.20.1
 
 * **A CraftBridge update no longer changes the pack by itself.** The pack's description named the
